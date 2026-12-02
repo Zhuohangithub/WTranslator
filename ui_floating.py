@@ -1,19 +1,30 @@
 import ctypes
-from ctypes import wintypes
 import html
 import math
+from pathlib import Path
 import re
+import sys
 import time
 from typing import Callable, Optional
 
 from PySide6.QtCore import QPoint, QRect, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor, QCursor, QFont, QPainter, QPainterPath, QPen
+from PySide6.QtGui import (
+    QColor,
+    QCursor,
+    QFont,
+    QKeySequence,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -21,6 +32,12 @@ from PySide6.QtWidgets import (
 import win32con
 import win32gui
 
+# OTA 兼容：旧版 main.py 热加载本模块时，确保新增根目录模块可被导入。
+_APP_DIR = Path(__file__).resolve().parent
+if str(_APP_DIR) not in sys.path:
+    sys.path.insert(0, str(_APP_DIR))
+
+from async_tasks import TaskRunner
 from config import load_config
 from extractor import (
     SelectionContext,
@@ -30,6 +47,13 @@ from extractor import (
 )
 from llm_service import TranslationResult, process_selection
 from storage import VocabStorage
+from ui_theme import (
+    PALETTE,
+    POPUP_BADGE_META,
+    build_popup_stylesheet,
+    format_user_error,
+    repolish,
+)
 
 
 def _set_no_activate(hwnd: int) -> None:
@@ -46,7 +70,11 @@ def _set_no_activate(hwnd: int) -> None:
 
 
 class TranslationWorker(QThread):
-    """后台异步执行 AI 查询与数据库存储（或纠错分析），避免阻塞界面。"""
+    """后台异步执行 AI 查询与数据库存储（或纠错分析），避免阻塞界面。
+
+    保留该类以兼容既有导入接口；新代码统一使用 async_tasks.TaskRunner，
+    以便快速连点时只让最新请求的结果生效。
+    """
 
     finished_result = Signal(object)
 
@@ -72,8 +100,9 @@ class TranslationWorker(QThread):
 class FloatingTIcon(QWidget):
     """
     划词后浮现的双按钮半透明悬浮框：
-    - 左侧（原蓝灰半透明框 'T'）：点击触发查词翻译与生词入库；
-    - 右侧（橙色半透明框 'C'）：点击触发纠错模式（自动识别所在句子、判断是否合适并给出可替代词，不入单词本）。
+    - 左侧（岩板灰蓝半透明框 'T'）：点击触发查词翻译与生词入库；
+    - 右侧（暖陶灰橙半透明框 'C'）：点击触发纠错模式（自动识别所在句子、
+      判断是否合适并给出可替代词，不入单词本）。
     """
 
     clicked = Signal(QPoint)
@@ -162,35 +191,53 @@ class FloatingTIcon(QWidget):
         font = QFont("Georgia", 15, QFont.Weight.Bold)
         painter.setFont(font)
 
-        # 1. 左侧：原版蓝灰半透明框 ('T' 翻译模式)
+        # 1. 左侧：岩板灰蓝半透明框 ('T' 翻译模式)
         left_path = QPainterPath()
         left_path.addRoundedRect(self._left_rect, 9, 9)
         left_hover = self._hovered and (self._hovered_part in (None, "translate"))
-        left_bg = QColor(74, 98, 124, 235) if left_hover else QColor(56, 74, 96, 210)
+        left_bg = (
+            QColor(52, 71, 90, 242) if left_hover else QColor(63, 85, 107, 222)
+        )
         painter.fillPath(left_path, left_bg)
-        painter.setPen(QPen(QColor(156, 176, 198, 180), 1.4))
+        painter.setPen(QPen(QColor(168, 184, 200, 175), 1.4))
         painter.drawPath(left_path)
-        painter.setPen(QColor(248, 250, 252))
+        painter.setPen(QColor(248, 249, 250))
         painter.drawText(self._left_rect, Qt.AlignmentFlag.AlignCenter, "T")
 
-        # 2. 右侧：橙色半透明框 ('C' 纠错模式)
+        # 2. 右侧：暖陶灰橙半透明框 ('C' 纠错模式)
         right_path = QPainterPath()
         right_path.addRoundedRect(self._right_rect, 9, 9)
         right_hover = self._hovered and (self._hovered_part == "correction")
         right_bg = (
-            QColor(235, 132, 52, 238) if right_hover else QColor(214, 112, 38, 210)
+            QColor(138, 77, 44, 242) if right_hover else QColor(158, 91, 54, 222)
         )
         painter.fillPath(right_path, right_bg)
-        painter.setPen(QPen(QColor(248, 194, 145, 190), 1.4))
+        painter.setPen(QPen(QColor(214, 176, 150, 175), 1.4))
         painter.drawPath(right_path)
-        painter.setPen(QColor(255, 250, 245))
+        painter.setPen(QColor(250, 246, 242))
         painter.drawText(self._right_rect, Qt.AlignmentFlag.AlignCenter, "C")
+
+
+def _highlight_html(sentence: str, term: str) -> str:
+    escaped_sent = html.escape(sentence)
+    escaped_term = html.escape(term.strip())
+    if not escaped_term:
+        return escaped_sent
+    pattern = re.compile(re.escape(escaped_term), re.IGNORECASE)
+    return pattern.sub(
+        lambda m: (
+            f"<b style='color:{PALETTE['primary']}; background:{PALETTE['accent_soft']}; "
+            f"padding:0 3px; border-radius:3px;'>{m.group(0)}</b>"
+        ),
+        escaped_sent,
+    )
 
 
 class TranslationPopup(QWidget):
     """点击 'T' 图标后展示的翻译结果悬浮卡片。"""
 
     vocab_updated = Signal()
+    open_settings_requested = Signal()
 
     def __init__(self, on_open_review: Optional[Callable[[], None]] = None) -> None:
         super().__init__(
@@ -200,52 +247,20 @@ class TranslationPopup(QWidget):
             | Qt.WindowType.Tool,
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setStyleSheet(build_popup_stylesheet())
         self.on_open_review = on_open_review
         self._drag_offset: Optional[QPoint] = None
+        self._copy_text = ""
 
         self.setMinimumWidth(380)
-        self.setMaximumWidth(480)
+        self.setMaximumWidth(520)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(8, 8, 8, 8)
 
         self.card = QFrame(self)
         self.card.setObjectName("PopupCard")
-        self.card.setStyleSheet(
-            """
-            QFrame#PopupCard {
-                background-color: #F7F8FA;
-                border: 1.5px solid #9CB0C6;
-                border-radius: 12px;
-            }
-            QLabel {
-                color: #27303F;
-                font-family: 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
-            }
-            QPushButton#ActionBtn {
-                background-color: #E6ECF2;
-                color: #3E5876;
-                border: 1px solid #B8C7D9;
-                border-radius: 6px;
-                padding: 3px 10px;
-                font-size: 12px;
-            }
-            QPushButton#ActionBtn:hover {
-                background-color: #D8E2ED;
-            }
-            QPushButton#CloseBtn {
-                background: transparent;
-                color: #64748B;
-                border: none;
-                font-size: 15px;
-                font-weight: bold;
-                padding: 2px 6px;
-            }
-            QPushButton#CloseBtn:hover {
-                color: #824646;
-            }
-            """
-        )
+        self.card.setProperty("popupMode", "translate")
         outer.addWidget(self.card)
 
         card_layout = QVBoxLayout(self.card)
@@ -254,26 +269,41 @@ class TranslationPopup(QWidget):
 
         # 顶部标题栏
         top_bar = QHBoxLayout()
+        top_bar.setSpacing(6)
+
         self.title_lbl = QLabel("WTranslator")
-        self.title_lbl.setStyleSheet("font-size: 18px; font-weight: bold; color: #1E2530;")
+        self.title_lbl.setObjectName("PopupTitle")
         self.title_lbl.setWordWrap(True)
+        self.title_lbl.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
         top_bar.addWidget(self.title_lbl, 1)
 
         self.badge_lbl = QLabel("")
-        self.badge_lbl.setStyleSheet(
-            "font-size: 11px; padding: 2px 8px; border-radius: 5px; background: #E1E8F0; color: #3E5876;"
-        )
+        self.badge_lbl.setObjectName("PopupBadge")
+        self.badge_lbl.setProperty("badge", "muted")
         top_bar.addWidget(self.badge_lbl)
+
+        self.copy_btn = QPushButton("复制")
+        self.copy_btn.setObjectName("PopupCopy")
+        self.copy_btn.setProperty("variant", "ghost")
+        self.copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.copy_btn.setToolTip("复制当前译文或核心释义")
+        self.copy_btn.clicked.connect(self._copy_current)
+        self.copy_btn.hide()
+        top_bar.addWidget(self.copy_btn)
 
         if self.on_open_review:
             review_btn = QPushButton("复习本")
-            review_btn.setObjectName("ActionBtn")
+            review_btn.setObjectName("PopupAction")
+            review_btn.setProperty("variant", "default")
             review_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             review_btn.clicked.connect(self.on_open_review)
             top_bar.addWidget(review_btn)
 
         close_btn = QPushButton("×")
-        close_btn.setObjectName("CloseBtn")
+        close_btn.setObjectName("PopupClose")
+        close_btn.setProperty("variant", "ghost")
         close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         close_btn.clicked.connect(self.hide)
         top_bar.addWidget(close_btn)
@@ -282,93 +312,86 @@ class TranslationPopup(QWidget):
 
         # 音标行
         self.phonetic_lbl = QLabel("")
-        self.phonetic_lbl.setStyleSheet("font-size: 13px; color: #526071;")
+        self.phonetic_lbl.setObjectName("PopupPhonetic")
         card_layout.addWidget(self.phonetic_lbl)
 
         # 超出句子词数上限提示框
         self.warning_lbl = QLabel("")
+        self.warning_lbl.setObjectName("PopupWarning")
         self.warning_lbl.setWordWrap(True)
-        self.warning_lbl.setStyleSheet(
-            "background-color: #EFECE4; color: #6E5931; border: 1px solid #B0935A; "
-            "border-radius: 6px; padding: 6px 10px; font-size: 12px;"
-        )
         self.warning_lbl.hide()
         card_layout.addWidget(self.warning_lbl)
 
         # 释义与语境正文区
         self.body_lbl = QLabel("")
+        self.body_lbl.setObjectName("PopupBody")
         self.body_lbl.setWordWrap(True)
-        self.body_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.body_lbl.setStyleSheet("font-size: 13px; line-height: 1.5;")
+        self.body_lbl.setTextFormat(Qt.TextFormat.RichText)
+        self.body_lbl.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
         card_layout.addWidget(self.body_lbl)
 
-    def _apply_card_theme(self, is_correction: bool) -> None:
-        border_col = "#D8965E" if is_correction else "#9CB0C6"
-        bg_col = "#FDF9F5" if is_correction else "#F7F8FA"
-        self.card.setStyleSheet(
-            f"""
-            QFrame#PopupCard {{
-                background-color: {bg_col};
-                border: 1.5px solid {border_col};
-                border-radius: 12px;
-            }}
-            QLabel {{
-                color: #27303F;
-                font-family: 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
-            }}
-            QPushButton#ActionBtn {{
-                background-color: #E6ECF2;
-                color: #3E5876;
-                border: 1px solid #B8C7D9;
-                border-radius: 6px;
-                padding: 3px 10px;
-                font-size: 12px;
-            }}
-            QPushButton#ActionBtn:hover {{
-                background-color: #D8E2ED;
-            }}
-            QPushButton#CloseBtn {{
-                background: transparent;
-                color: #64748B;
-                border: none;
-                font-size: 15px;
-                font-weight: bold;
-                padding: 2px 6px;
-            }}
-            QPushButton#CloseBtn:hover {{
-                color: #824646;
-            }}
-            """
-        )
+        # 未配置 API Key 时的原地设置入口（默认隐藏）
+        self.settings_btn = QPushButton("配置模型服务")
+        self.settings_btn.setObjectName("PopupSettings")
+        self.settings_btn.setProperty("variant", "primary")
+        self.settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.settings_btn.clicked.connect(self._on_settings_clicked)
+        self.settings_btn.hide()
+        card_layout.addWidget(self.settings_btn, 0, Qt.AlignmentFlag.AlignLeft)
 
+        # Esc 关闭：气泡窗或任一子控件获得焦点时均生效
+        self._esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        self._esc_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._esc_shortcut.activated.connect(self.hide)
+
+        self._copy_timer = QTimer(self)
+        self._copy_timer.setSingleShot(True)
+        self._copy_timer.timeout.connect(lambda: self.copy_btn.setText("复制"))
+
+    # ------------------------------------------------------------------
+    # 主题与徽章
+    # ------------------------------------------------------------------
+    def _apply_card_theme(self, is_correction: bool) -> None:
+        self.card.setProperty(
+            "popupMode", "correction" if is_correction else "translate"
+        )
+        repolish(self.card)
+
+    def _set_badge(self, key: str) -> None:
+        text, tone = POPUP_BADGE_META.get(key, ("", "muted"))
+        self.badge_lbl.setText(text)
+        self.badge_lbl.setProperty("badge", tone)
+        self.badge_lbl.setVisible(bool(text))
+        repolish(self.badge_lbl)
+
+    # ------------------------------------------------------------------
+    # 加载与渲染
+    # ------------------------------------------------------------------
     def show_loading(
         self, pos: QPoint, ctx: SelectionContext, mode: str = "translate"
     ) -> None:
         is_corr = mode == "correction"
         self._apply_card_theme(is_corr)
+        self._copy_text = ""
+        self.copy_btn.hide()
+        self.settings_btn.hide()
         self.title_lbl.setText(ctx.selected_text[:60])
 
         if is_corr:
-            self.badge_lbl.setText("纠错模式 (不入库)")
-            self.badge_lbl.setStyleSheet(
-                "font-size: 11px; font-weight: bold; padding: 2px 8px; border-radius: 5px; "
-                "background: #F9E6D4; color: #9A4D18; border: 1px solid #DFB086;"
-            )
+            self._set_badge("correction_loading")
             self.phonetic_lbl.hide()
             self.warning_lbl.hide()
             self.body_lbl.setText("正在识别所在句子并评估用词与可替代词，请稍候...")
         else:
-            type_names = {"word": "单词查询", "phrase": "短语鉴别", "sentence": "句段直译"}
-            self.badge_lbl.setText(type_names.get(ctx.selection_type, "翻译中"))
-            self.badge_lbl.setStyleSheet(
-                "font-size: 11px; padding: 2px 8px; border-radius: 5px; background: #E1E8F0; color: #3E5876;"
-            )
+            self._set_badge("loading")
             self.phonetic_lbl.hide()
 
             if ctx.sentence_over_limit:
                 self.warning_lbl.setText(
-                    f"所在句子超出词数上限（当前 {ctx.sentence_word_count} 词 > 上限 {ctx.sentence_limit} 词），"
-                    "本次未向 AI 发送上下文句子。"
+                    f"所在句子超出词数上限（当前 {ctx.sentence_word_count} 词 > 上限 "
+                    f"{ctx.sentence_limit} 词），本次未向 AI 发送上下文句子。"
                 )
                 self.warning_lbl.show()
             else:
@@ -382,221 +405,305 @@ class TranslationPopup(QWidget):
         self.raise_()
 
     def render_result(self, res: TranslationResult) -> None:
-        if res.mode == "error":
-            self.badge_lbl.setText("请求异常")
-            self.badge_lbl.setStyleSheet(
-                "font-size: 11px; padding: 2px 8px; border-radius: 5px; background: #EDDEDE; color: #824646;"
-            )
-            self.body_lbl.setText(res.error_msg)
-            self.adjustSize()
+        self.title_lbl.setText(res.term[:80])
+        if res.missing_api_key:
+            self._render_missing_key(res)
             return
 
-        self.title_lbl.setText(res.term[:80])
+        if res.mode == "error":
+            self._apply_card_theme(False)
+            self._set_badge("error")
+            self.phonetic_lbl.hide()
+            self.warning_lbl.hide()
+            self.copy_btn.hide()
+            self.settings_btn.hide()
+            message = html.escape(
+                res.error_msg or "请求未完成，请稍后重试；若持续失败，请检查网络与接口设置。"
+            )
+            self.body_lbl.setText(
+                f"<div style='background:{PALETTE['danger_soft']}; color:{PALETTE['danger']}; "
+                f"border:1px solid #D9C2C0; border-radius:6px; padding:9px 11px;'>"
+                f"{message}</div>"
+            )
+            self._copy_text = res.error_msg or ""
+            self._fit_to_content()
+            return
 
         # 纠错模式专属渲染（不存入单词本）
         if res.mode == "correction":
             self._apply_card_theme(True)
-            self.badge_lbl.setText("纠错模式 (不入库)")
-            self.badge_lbl.setStyleSheet(
-                "font-size: 11px; font-weight: bold; padding: 2px 8px; border-radius: 5px; "
-                "background: #F9E6D4; color: #9A4D18; border: 1px solid #DFB086;"
-            )
+            self._set_badge("correction")
             self.phonetic_lbl.hide()
             self.warning_lbl.hide()
-
-            parts = []
-            # 1. 是否合适结论与详细分析
-            verdict_text = html.escape(
-                res.verdict or ("使用合适" if res.is_appropriate else "使用欠佳 / 建议替换")
-            )
-            analysis_text = html.escape(res.correction_analysis or "")
-            if res.is_appropriate:
-                v_bg, v_border, v_fg, v_icon = "#EBF5EE", "#4C8C68", "#2B6142", "✓"
-            else:
-                v_bg, v_border, v_fg, v_icon = "#FBECE4", "#C86D44", "#9A4220", "⚠"
-
-            parts.append(
-                f"<div style='margin-top:4px; padding:8px 10px; background:{v_bg}; "
-                f"border-left:3.5px solid {v_border}; border-radius:5px;'>"
-                f"<div style='font-weight:bold; color:{v_fg}; font-size:13px;'>"
-                f"{v_icon} 用词评估：{verdict_text}</div>"
-                + (
-                    f"<div style='margin-top:4px; color:#27303F; font-size:12.5px;'>{analysis_text}</div>"
-                    if analysis_text
-                    else ""
-                )
-                + "</div>"
-            )
-
-            # 2. 可替代词推荐（无论合适与否均展示）
-            alt_lines = []
-            for item in res.alternatives or []:
-                w = html.escape(str(item.get("word") or "").strip())
-                m = html.escape(str(item.get("meaning") or "").strip())
-                if not w:
-                    continue
-                if m:
-                    alt_lines.append(
-                        f"<div style='margin-top:4px;'>"
-                        f"<span style='background:#F6E3D2; color:#8C4212; padding:1px 6px; "
-                        f"border-radius:4px; font-weight:bold; font-size:12.5px;'>{w}</span> "
-                        f"<span style='color:#334155; font-size:12.5px;'>{m}</span></div>"
-                    )
-                else:
-                    alt_lines.append(
-                        f"<div style='margin-top:4px;'>"
-                        f"<span style='background:#F6E3D2; color:#8C4212; padding:1px 6px; "
-                        f"border-radius:4px; font-weight:bold; font-size:12.5px;'>{w}</span></div>"
-                    )
-            if alt_lines:
-                parts.append(
-                    f"<div style='margin-top:8px; padding:7px 10px; background:#FAF1E8; "
-                    f"border:1px solid #EBD4BE; border-radius:5px;'>"
-                    f"<div style='font-weight:bold; color:#9A4D18; font-size:12.5px;'>可替代词推荐：</div>"
-                    f"{''.join(alt_lines)}</div>"
-                )
-
-            # 3. 自动识别的所在句子与参考译文
-            if res.sentence:
-                escaped_sent = html.escape(res.sentence)
-                escaped_term = html.escape(res.term.strip())
-                if escaped_term:
-                    pattern = re.compile(re.escape(escaped_term), re.IGNORECASE)
-                    escaped_sent = pattern.sub(
-                        lambda m: f"<b style='color:#8C4212; background:#F6E3D2; padding:0 3px; border-radius:3px;'>{m.group(0)}</b>",
-                        escaped_sent,
-                    )
-                parts.append(
-                    f"<div style='margin-top:8px; padding:6px 9px; background:#F5EFEA; "
-                    f"border-radius:4px; font-size:12px; color:#334155;'>"
-                    f"<div><b>识别原句：</b>{escaped_sent}</div>"
-                    + (
-                        f"<div style='margin-top:3px; color:#526071;'><b>参考译文：</b>{html.escape(res.sentence_translation)}</div>"
-                        if res.sentence_translation
-                        else ""
-                    )
-                    + "</div>"
-                )
-
-            self.body_lbl.setText("".join(parts) or "无返回内容")
-            self.adjustSize()
+            self.settings_btn.hide()
+            self.body_lbl.setText(self._build_correction_html(res))
+            self._copy_text = self._build_correction_text(res)
+            self.copy_btn.setText("复制")
+            self.copy_btn.show()
+            self._fit_to_content()
             return
 
         self._apply_card_theme(False)
+        self.settings_btn.hide()
 
-        # 状态徽章
         if res.just_resurrected:
-            self.badge_lbl.setText("又回来啦 (已激活黄框)")
-            self.badge_lbl.setStyleSheet(
-                "font-size: 11px; font-weight: bold; padding: 2px 8px; border-radius: 5px; "
-                "background: #EDE5D3; color: #7D6435; border: 1px solid #B0935A;"
-            )
+            self._set_badge("resurrected")
         elif res.is_incremental:
-            self.badge_lbl.setText("增量更新句库")
-            self.badge_lbl.setStyleSheet(
-                "font-size: 11px; padding: 2px 8px; border-radius: 5px; background: #E1E8F0; color: #3E5876;"
-            )
+            self._set_badge("incremental")
         elif res.mode == "word":
-            self.badge_lbl.setText("单词已入库")
-            self.badge_lbl.setStyleSheet(
-                "font-size: 11px; padding: 2px 8px; border-radius: 5px; background: #E1E8F0; color: #3E5876;"
-            )
+            self._set_badge("word")
         elif res.mode == "phrase":
-            self.badge_lbl.setText("短语已入库")
-            self.badge_lbl.setStyleSheet(
-                "font-size: 11px; padding: 2px 8px; border-radius: 5px; background: #E1E8F0; color: #3E5876;"
-            )
+            self._set_badge("phrase")
         elif res.mode == "phrase_non_fixed":
-            self.badge_lbl.setText("非固定短语 (不入库)")
-            self.badge_lbl.setStyleSheet(
-                "font-size: 11px; padding: 2px 8px; border-radius: 5px; background: #E5E8EC; color: #526071;"
-            )
+            self._set_badge("non_fixed")
         else:
-            self.badge_lbl.setText("句段直译 (不入库)")
-            self.badge_lbl.setStyleSheet(
-                "font-size: 11px; padding: 2px 8px; border-radius: 5px; background: #E5E8EC; color: #526071;"
-            )
+            self._set_badge("sentence")
 
-        # 音标
         if res.phonetic:
             self.phonetic_lbl.setText(res.phonetic)
             self.phonetic_lbl.show()
         else:
             self.phonetic_lbl.hide()
 
-        # 句子超出词上限提示
         if res.sentence_over_limit:
             self.warning_lbl.setText(
-                f"所在句子超出词数上限（当前 {res.sentence_word_count} 词 > 上限 {res.sentence_limit} 词），"
-                "未发送句子，仅展示词条释义。"
+                f"所在句子超出词数上限（当前 {res.sentence_word_count} 词 > 上限 "
+                f"{res.sentence_limit} 词），未发送句子，仅展示词条释义。"
             )
             self.warning_lbl.show()
         else:
             self.warning_lbl.hide()
 
-        # 组装 HTML 正文
-        parts = []
-        if res.mode in ("sentence", "phrase_non_fixed"):
-            parts.append(
-                f"<div style='font-size:14px; color:#1E2530; margin-top:4px;'>"
-                f"{html.escape(res.direct_translation)}</div>"
-            )
-        else:
-            # 单词展示【词性 + 释义】，短语仅展示【释义（无词性）】
-            if res.meanings:
-                meaning_lines = []
-                for item in res.meanings:
-                    pos = (item.get("pos") or "").strip()
-                    m_text = html.escape(str(item.get("meaning") or ""))
-                    if pos and res.mode == "word":
-                        meaning_lines.append(
-                            f"<div style='margin-bottom:3px;'>"
-                            f"<span style='background:#DDE5EE; color:#3E5876; padding:1px 5px; "
-                            f"border-radius:4px; font-weight:bold; font-size:12px;'>{html.escape(pos)}</span> "
-                            f"<span>{m_text}</span></div>"
-                        )
-                    else:
-                        meaning_lines.append(
-                            f"<div style='margin-bottom:3px; font-weight:500;'>• {m_text}</div>"
-                        )
-                parts.append("".join(meaning_lines))
-
-            # 句中用法与原句翻译
-            if res.context_usage:
-                parts.append(
-                    f"<div style='margin-top:8px; padding:7px 9px; background:#EDF1F5; "
-                    f"border-left:3px solid #5B7A9C; border-radius:4px;'>"
-                    f"<b style='color:#3E5876;'>句中用法：</b>{html.escape(res.context_usage)}</div>"
-                )
-            if res.sentence:
-                parts.append(
-                    f"<div style='margin-top:6px; padding:6px 9px; background:#F1F3F6; "
-                    f"border-radius:4px; font-size:12px; color:#334155;'>"
-                    f"<div><b>原句：</b>{html.escape(res.sentence)}</div>"
-                    + (
-                        f"<div style='margin-top:3px; color:#526071;'><b>译文：</b>{html.escape(res.sentence_translation)}</div>"
-                        if res.sentence_translation
-                        else ""
-                    )
-                    + "</div>"
-                )
-
-        self.body_lbl.setText("".join(parts) or "无返回内容")
-        self.adjustSize()
+        self.body_lbl.setText(self._build_translation_html(res))
+        self._copy_text = self._build_translation_text(res)
+        self.copy_btn.setText("复制")
+        self.copy_btn.show()
+        self._fit_to_content()
 
         if res.stored:
             self.vocab_updated.emit()
 
+    def _render_missing_key(self, res: TranslationResult) -> None:
+        self._apply_card_theme(False)
+        self._set_badge("missing_key")
+        self.phonetic_lbl.hide()
+        self.warning_lbl.hide()
+        self.copy_btn.hide()
+        self.settings_btn.show()
+        message = html.escape(res.error_msg or "")
+        self.body_lbl.setText(
+            f"<div style='background:{PALETTE['accent_soft']}; "
+            f"border-left:3px solid {PALETTE['primary']}; border-radius:5px; "
+            f"padding:9px 11px; color:{PALETTE['fg_soft']};'>"
+            f"{message}</div>"
+        )
+        self._copy_text = res.error_msg or ""
+        self._fit_to_content()
+
+    def _build_translation_html(self, res: TranslationResult) -> str:
+        if res.mode in ("sentence", "phrase_non_fixed"):
+            return (
+                f"<div style='font-size:14px; color:{PALETTE['fg']}; margin-top:2px;'>"
+                f"{html.escape(res.direct_translation)}</div>"
+            )
+
+        parts: list[str] = []
+        # 单词展示【词性 + 释义】，短语仅展示【释义（无词性）】
+        if res.meanings:
+            meaning_lines = []
+            for item in res.meanings:
+                pos = str(item.get("pos") or "").strip()
+                meaning = html.escape(str(item.get("meaning") or ""))
+                if pos and res.mode == "word":
+                    meaning_lines.append(
+                        f"<div style='margin-bottom:3px;'>"
+                        f"<span style='background:{PALETTE['blue_tag_bg']}; "
+                        f"color:{PALETTE['primary']}; padding:1px 5px; border-radius:4px; "
+                        f"font-weight:600; font-size:12px;'>{html.escape(pos)}</span> "
+                        f"<span>{meaning}</span></div>"
+                    )
+                else:
+                    meaning_lines.append(
+                        f"<div style='margin-bottom:3px; font-weight:500;'>• {meaning}</div>"
+                    )
+            parts.append("".join(meaning_lines))
+
+        if res.context_usage:
+            parts.append(
+                f"<div style='margin-top:8px; padding:7px 9px; "
+                f"background:{PALETTE['accent_soft']}; "
+                f"border-left:3px solid {PALETTE['primary']}; border-radius:4px;'>"
+                f"<b style='color:{PALETTE['primary']};'>句中用法：</b>"
+                f"{html.escape(res.context_usage)}</div>"
+            )
+        if res.sentence:
+            parts.append(
+                f"<div style='margin-top:6px; padding:6px 9px; "
+                f"background:{PALETTE['surface_muted']}; border-radius:4px; "
+                f"font-size:12px; color:{PALETTE['fg_soft']};'>"
+                f"<div><b>原句：</b>{html.escape(res.sentence)}</div>"
+                + (
+                    f"<div style='margin-top:3px; color:{PALETTE['fg_muted']};'>"
+                    f"<b>译文：</b>{html.escape(res.sentence_translation)}</div>"
+                    if res.sentence_translation
+                    else ""
+                )
+                + "</div>"
+            )
+        return "".join(parts) or "无返回内容"
+
+    def _build_translation_text(self, res: TranslationResult) -> str:
+        if res.mode in ("sentence", "phrase_non_fixed"):
+            return res.direct_translation
+        lines = [res.term]
+        if res.phonetic:
+            lines.append(res.phonetic)
+        for item in res.meanings:
+            pos = str(item.get("pos") or "").strip()
+            meaning = str(item.get("meaning") or "").strip()
+            lines.append(f"{pos} {meaning}".strip())
+        if res.context_usage:
+            lines.append(f"句中用法：{res.context_usage}")
+        if res.sentence:
+            lines.append(f"原句：{res.sentence}")
+        if res.sentence_translation:
+            lines.append(f"译文：{res.sentence_translation}")
+        return "\n".join(line for line in lines if line)
+
+    def _build_correction_html(self, res: TranslationResult) -> str:
+        parts: list[str] = []
+        verdict_text = html.escape(
+            res.verdict or ("使用合适" if res.is_appropriate else "使用欠佳 / 建议替换")
+        )
+        analysis_text = html.escape(res.correction_analysis or "")
+        if res.is_appropriate:
+            v_bg = PALETTE["success_soft"]
+            v_border = PALETTE["success"]
+            v_fg = PALETTE["success"]
+            v_icon = "✓"
+        else:
+            v_bg = PALETTE["danger_soft"]
+            v_border = PALETTE["red_accent"]
+            v_fg = PALETTE["red_accent"]
+            v_icon = "⚠"
+
+        parts.append(
+            f"<div style='margin-top:4px; padding:8px 10px; background:{v_bg}; "
+            f"border-left:3px solid {v_border}; border-radius:5px;'>"
+            f"<div style='font-weight:600; color:{v_fg}; font-size:13px;'>"
+            f"{v_icon} 用词评估：{verdict_text}</div>"
+            + (
+                f"<div style='margin-top:4px; color:{PALETTE['fg_soft']}; "
+                f"font-size:12.5px;'>{analysis_text}</div>"
+                if analysis_text
+                else ""
+            )
+            + "</div>"
+        )
+
+        alt_lines = []
+        for item in res.alternatives or []:
+            word = html.escape(str(item.get("word") or "").strip())
+            meaning = html.escape(str(item.get("meaning") or "").strip())
+            if not word:
+                continue
+            if meaning:
+                alt_lines.append(
+                    f"<div style='margin-top:4px;'>"
+                    f"<span style='background:{PALETTE['corr_soft']}; "
+                    f"color:{PALETTE['corr_accent']}; padding:1px 6px; border-radius:4px; "
+                    f"font-weight:600; font-size:12.5px;'>{word}</span> "
+                    f"<span style='color:{PALETTE['fg_soft']}; font-size:12.5px;'>"
+                    f"{meaning}</span></div>"
+                )
+            else:
+                alt_lines.append(
+                    f"<div style='margin-top:4px;'>"
+                    f"<span style='background:{PALETTE['corr_soft']}; "
+                    f"color:{PALETTE['corr_accent']}; padding:1px 6px; border-radius:4px; "
+                    f"font-weight:600; font-size:12.5px;'>{word}</span></div>"
+                )
+        if alt_lines:
+            parts.append(
+                f"<div style='margin-top:8px; padding:7px 10px; "
+                f"background:{PALETTE['corr_soft']}; "
+                f"border:1px solid {PALETTE['corr_border']}; border-radius:5px;'>"
+                f"<div style='font-weight:600; color:{PALETTE['corr_accent']}; "
+                f"font-size:12.5px;'>可替代词推荐：</div>"
+                f"{''.join(alt_lines)}</div>"
+            )
+
+        if res.sentence:
+            parts.append(
+                f"<div style='margin-top:8px; padding:6px 9px; "
+                f"background:{PALETTE['surface_muted']}; border-radius:4px; "
+                f"font-size:12px; color:{PALETTE['fg_soft']};'>"
+                f"<div><b>识别原句：</b>{_highlight_html(res.sentence, res.term)}</div>"
+                + (
+                    f"<div style='margin-top:3px; color:{PALETTE['fg_muted']};'>"
+                    f"<b>参考译文：</b>{html.escape(res.sentence_translation)}</div>"
+                    if res.sentence_translation
+                    else ""
+                )
+                + "</div>"
+            )
+        return "".join(parts) or "无返回内容"
+
+    def _build_correction_text(self, res: TranslationResult) -> str:
+        lines = [f"用词评估：{res.verdict}"]
+        if res.correction_analysis:
+            lines.append(res.correction_analysis)
+        for item in res.alternatives or []:
+            word = str(item.get("word") or "").strip()
+            meaning = str(item.get("meaning") or "").strip()
+            if word:
+                lines.append(f"可替代词：{word} {meaning}".rstrip())
+        if res.sentence:
+            lines.append(f"识别原句：{res.sentence}")
+        if res.sentence_translation:
+            lines.append(f"参考译文：{res.sentence_translation}")
+        return "\n".join(lines)
+
+    # ------------------------------------------------------------------
+    # 操作
+    # ------------------------------------------------------------------
+    def _on_settings_clicked(self) -> None:
+        self.hide()
+        self.open_settings_requested.emit()
+
+    def _copy_current(self) -> None:
+        if not self._copy_text:
+            return
+        QApplication.clipboard().setText(self._copy_text)
+        self.copy_btn.setText("已复制")
+        self._copy_timer.start(1200)
+
+    def _fit_to_content(self) -> None:
+        """内容变化后重新计算尺寸，并把窗口钳回当前屏幕可视区域。"""
+        self.adjustSize()
+        self._place_within_screen(self.pos())
+
     def _place_within_screen(self, pos: QPoint) -> None:
         screen = QApplication.screenAt(pos) or QApplication.primaryScreen()
+        if screen is None:
+            return
         avail = screen.availableGeometry()
         x = min(max(avail.left() + 10, pos.x()), avail.right() - self.width() - 10)
         y = min(max(avail.top() + 10, pos.y()), avail.bottom() - self.height() - 10)
         self.move(x, y)
 
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            self.hide()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
-            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            self._drag_offset = (
+                event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            )
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:
@@ -613,6 +720,7 @@ class SelectionCoordinator:
     """
     轻量级划词监听器：
     检测鼠标拖拽划词或双击选词 -> 弹出半透明 'T' 图标 -> 点击后调用取词与翻译弹窗。
+    异步查询统一由 TaskRunner 调度，快速连点只保留最新结果。
     """
 
     def __init__(
@@ -626,7 +734,8 @@ class SelectionCoordinator:
         self.t_icon.clicked.connect(self._on_t_icon_clicked)
         self.t_icon.correction_clicked.connect(self._on_correction_icon_clicked)
 
-        self._worker: Optional[TranslationWorker] = None
+        self.task_runner = TaskRunner()
+        self._detect_busy = False
         self._was_lbutton_down = False
         self._down_pos = QPoint(0, 0)
         self._down_time = 0.0
@@ -644,6 +753,11 @@ class SelectionCoordinator:
     def _poll_mouse_state(self) -> None:
         state = ctypes.windll.user32.GetAsyncKeyState(0x01)  # VK_LBUTTON
         is_down = (state & 0x8000) != 0
+
+        # 鼠标既未按下、此前也未按下：无需查询 QCursor 或做窗口几何运算。
+        if not is_down and not self._was_lbutton_down:
+            return
+
         cur_pos = QCursor.pos()
         now = time.time()
 
@@ -654,7 +768,9 @@ class SelectionCoordinator:
             self._down_time = now
 
             # 如果点击在 T 图标或弹窗外部，自动收起
-            if self.t_icon.isVisible() and not self._is_point_in_widget(cur_pos, self.t_icon):
+            if self.t_icon.isVisible() and not self._is_point_in_widget(
+                cur_pos, self.t_icon
+            ):
                 self.t_icon.hide()
             if (
                 self.popup.isVisible()
@@ -698,43 +814,110 @@ class SelectionCoordinator:
             QTimer.singleShot(45, lambda p=cur_pos: self._try_show_t_icon(p))
 
     def _try_show_t_icon(self, pos: QPoint) -> None:
+        if self._detect_busy:
+            return
         cfg = load_config()
         global_mode = bool(cfg.get("global_mode", False))
 
-        if is_word_foreground():
-            if has_word_selection_fast():
+        self._detect_busy = True
+        try:
+            if is_word_foreground():
+                if has_word_selection_fast():
+                    self.t_icon.show_near(
+                        pos, float(cfg.get("icon_opacity", 0.78))
+                    )
+            elif global_mode:
                 self.t_icon.show_near(pos, float(cfg.get("icon_opacity", 0.78)))
-        elif global_mode:
-            self.t_icon.show_near(pos, float(cfg.get("icon_opacity", 0.78)))
+        finally:
+            self._detect_busy = False
+
+    def _handle_capture(self, icon_pos: QPoint, mode: str) -> None:
+        if self._detect_busy:
+            return
+        cfg = load_config()
+        limit = int(cfg.get("sentence_word_limit", 50))
+        global_mode = bool(cfg.get("global_mode", False))
+
+        self._detect_busy = True
+        try:
+            ctx = capture_selection(
+                sentence_word_limit=limit,
+                global_mode=global_mode,
+                for_correction=(mode == "correction"),
+            )
+        finally:
+            self._detect_busy = False
+
+        if ctx is None or not ctx.selected_text.strip():
+            return
+
+        self.popup.show_loading(icon_pos, ctx, mode=mode)
+        self._schedule_process(ctx, mode, cfg)
 
     def _on_t_icon_clicked(self, icon_pos: QPoint) -> None:
-        cfg = load_config()
-        limit = int(cfg.get("sentence_word_limit", 50))
-        global_mode = bool(cfg.get("global_mode", False))
-
-        ctx = capture_selection(sentence_word_limit=limit, global_mode=global_mode)
-        if ctx is None or not ctx.selected_text.strip():
-            return
-
-        self.popup.show_loading(icon_pos, ctx, mode="translate")
-        self._worker = TranslationWorker(ctx, self.storage, cfg, mode="translate")
-        self._worker.finished_result.connect(self.popup.render_result)
-        self._worker.start()
+        self._handle_capture(icon_pos, "translate")
 
     def _on_correction_icon_clicked(self, icon_pos: QPoint) -> None:
-        cfg = load_config()
-        limit = int(cfg.get("sentence_word_limit", 50))
-        global_mode = bool(cfg.get("global_mode", False))
+        self._handle_capture(icon_pos, "correction")
 
-        ctx = capture_selection(
-            sentence_word_limit=limit,
-            global_mode=global_mode,
-            for_correction=True,
+    def _schedule_process(
+        self,
+        ctx: SelectionContext,
+        mode: str,
+        cfg: Optional[dict] = None,
+    ) -> None:
+        active_cfg = cfg or load_config()
+
+        def _work() -> TranslationResult:
+            return process_selection(ctx, self.storage, active_cfg, mode=mode)
+
+        self.task_runner.run_latest(
+            _work,
+            self.popup.render_result,
+            lambda exc: self._render_task_error(ctx, active_cfg, exc),
         )
+
+    def _render_task_error(
+        self,
+        ctx: SelectionContext,
+        cfg: dict,
+        exc: Exception,
+    ) -> None:
+        self.popup.render_result(
+            TranslationResult(
+                mode="error",
+                term=ctx.selected_text,
+                error_msg=format_user_error(exc),
+                stored=False,
+                missing_api_key=not str(cfg.get("api_key", "") or "").strip(),
+            )
+        )
+
+    def process_context(
+        self,
+        ctx: SelectionContext,
+        mode: str = "translate",
+        pos: Optional[QPoint] = None,
+    ) -> None:
+        """供『模拟划词』与主入口复用的统一查词调度。"""
         if ctx is None or not ctx.selected_text.strip():
             return
+        target_pos = pos or QCursor.pos()
+        self.popup.show_loading(target_pos, ctx, mode=mode)
+        self._schedule_process(ctx, mode)
 
-        self.popup.show_loading(icon_pos, ctx, mode="correction")
-        self._worker = TranslationWorker(ctx, self.storage, cfg, mode="correction")
-        self._worker.finished_result.connect(self.popup.render_result)
-        self._worker.start()
+    def shutdown(self) -> None:
+        """停止轮询并让未完成异步查询的回调立即失效。"""
+        try:
+            self._poll_timer.stop()
+        except Exception:
+            pass
+        try:
+            self.task_runner.cancel_pending()
+        except Exception:
+            pass
+        try:
+            self.t_icon.hide()
+            self.popup.hide()
+        except Exception:
+            pass

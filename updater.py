@@ -1,13 +1,39 @@
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import httpx
 
 from config import APP_DIR, get_current_version, load_config
+
+# OTA 兼容：旧版入口热加载本模块时，先把安装目录加入 sys.path。
+_APP_DIR = Path(__file__).resolve().parent
+if str(_APP_DIR) not in sys.path:
+    sys.path.insert(0, str(_APP_DIR))
+
+from ui_theme import format_user_error
+
+DEFAULT_SYNC_FILES: List[str] = [
+    "ui_theme.py",
+    "async_tasks.py",
+    "config.py",
+    "storage.py",
+    "extractor.py",
+    "llm_service.py",
+    "updater.py",
+    "ui_floating.py",
+    "ui_review.py",
+    "main.py",
+    "version.json",
+]
+
+_UPDATE_HEADERS = {"User-Agent": "WTranslator-Updater/1.1"}
+_SAFE_UPDATE_SUFFIXES = {".py", ".json"}
 
 
 @dataclass
@@ -36,17 +62,37 @@ def is_newer_version(remote_ver: str, local_ver: str) -> bool:
 
 def _fetch_url_bytes(urls: List[str], timeout: float = 15.0) -> bytes:
     """依次尝试直连与镜像地址下载字节流。"""
-    last_err: Optional[Exception] = None
-    headers = {"User-Agent": "WTranslator-Updater/1.0"}
-    with httpx.Client(timeout=timeout, follow_redirects=True, headers=headers) as client:
-        for url in urls:
-            try:
-                resp = client.get(url)
-                if resp.status_code == 200:
-                    return resp.content
-            except Exception as e:
-                last_err = e
-    raise RuntimeError(f"无法连接 GitHub 更新源：{last_err or 'HTTP 请求失败'}")
+    with httpx.Client(
+        timeout=timeout,
+        follow_redirects=True,
+        headers=_UPDATE_HEADERS,
+    ) as client:
+        return _fetch_with_client(client, urls, timeout)
+
+
+def _fetch_with_client(
+    client: httpx.Client,
+    urls: List[str],
+    timeout: float = 15.0,
+) -> bytes:
+    error: Optional[Exception] = None
+    for url in urls:
+        try:
+            resp = client.get(url, timeout=timeout)
+            resp.raise_for_status()
+            if resp.status_code != 200 or not resp.content:
+                raise ValueError("Invalid update response")
+            return resp.content
+        except (httpx.HTTPError, ValueError) as exc:
+            # 镜像失败时保留直连的 HTTP 状态，便于定位权限和文件缺失。
+            if error is None or (
+                isinstance(exc, httpx.HTTPStatusError)
+                and not isinstance(error, httpx.HTTPStatusError)
+            ):
+                error = exc
+    if error is not None:
+        raise error
+    raise ValueError("No update URLs")
 
 
 def check_for_updates(
@@ -66,9 +112,13 @@ def check_for_updates(
     try:
         raw_bytes = _fetch_url_bytes(raw_urls, timeout=10.0)
         data = json.loads(raw_bytes.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("Invalid update manifest")
         remote_ver = str(data.get("version") or local_ver)
         changelog = str(data.get("changelog") or "")
-        files = list(data.get("files") or [])
+        files = data.get("files") or []
+        if not isinstance(files, list):
+            raise ValueError("Invalid update file list")
 
         has_upd = is_newer_version(remote_ver, local_ver)
         return UpdateInfo(
@@ -83,8 +133,35 @@ def check_for_updates(
             has_update=False,
             local_version=local_ver,
             remote_version=local_ver,
-            error=str(exc),
+            error=format_user_error(exc, context="update"),
         )
+
+
+def _safe_update_name(fname: str) -> bool:
+    """只允许安装目录下的简单 .py/.json 文件名，拒绝路径穿越与可执行文件。"""
+    if not isinstance(fname, str) or not fname or fname != fname.strip():
+        return False
+    path = Path(fname)
+    return (
+        path.name == fname
+        and not path.is_absolute()
+        and ".." not in path.parts
+        and fname.casefold() != "config.json"
+        and path.suffix.lower() in _SAFE_UPDATE_SUFFIXES
+    )
+
+
+def _download_one(
+    client: httpx.Client,
+    repo: str,
+    branch: str,
+    fname: str,
+) -> Tuple[str, bytes]:
+    urls = [
+        f"https://raw.githubusercontent.com/{repo}/{branch}/{fname}",
+        f"https://fastly.jsdelivr.net/gh/{repo}@{branch}/{fname}",
+    ]
+    return fname, _fetch_with_client(client, urls, timeout=15.0)
 
 
 def apply_online_update(
@@ -94,8 +171,8 @@ def apply_online_update(
 ) -> Tuple[bool, str]:
     """
     秒级在线热更新（兼容打包后的 WTranslator.exe 与源码环境）：
-    直接从 GitHub 拉取最新的核心业务模块到安装目录，无需重新下载几十 MB 的完整包，
-    重启后 WTranslator.exe 会自动优先加载安装目录下的最新热更新模块（数据库与配置完全保留）。
+    复用单个 httpx.Client 并发预下载全部目标文件到内存，只有全部成功且非空后
+    才通过临时文件 + os.replace() 原子写入安装目录，避免网络中断造成半更新。
     """
     cfg = load_config()
     repo = (repo or cfg.get("github_repo") or "Zhuohangithub/WTranslator").strip("/")
@@ -106,30 +183,62 @@ def apply_online_update(
         if info.error:
             return False, info.error
 
+    files_to_sync: List[str] = []
+    seen = set()
+    for fname in (info.files or DEFAULT_SYNC_FILES):
+        if not _safe_update_name(fname):
+            return False, "更新清单包含不允许同步的文件，请检查更新源。"
+        if fname in seen:
+            continue
+        seen.add(fname)
+        files_to_sync.append(fname)
+    if not files_to_sync:
+        return False, "更新清单为空，未执行任何写入。"
+
+    payload: Dict[str, bytes] = {}
+    temp_files: List[Tuple[Path, Path]] = []
     try:
-        files_to_sync = info.files or [
-            "config.py",
-            "storage.py",
-            "extractor.py",
-            "llm_service.py",
-            "updater.py",
-            "ui_floating.py",
-            "ui_review.py",
-            "main.py",
-            "version.json",
-        ]
-        for fname in files_to_sync:
-            urls = [
-                f"https://raw.githubusercontent.com/{repo}/{branch}/{fname}",
-                f"https://fastly.jsdelivr.net/gh/{repo}@{branch}/{fname}",
-            ]
-            content = _fetch_url_bytes(urls, timeout=15.0)
+        with httpx.Client(
+            timeout=15.0,
+            follow_redirects=True,
+            headers=_UPDATE_HEADERS,
+        ) as client:
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                futures = [
+                    executor.submit(_download_one, client, repo, branch, fname)
+                    for fname in files_to_sync
+                ]
+                for future in futures:
+                    fname, content = future.result()
+                    payload[fname] = content
+
+        if len(payload) != len(files_to_sync):
+            missing = [f for f in files_to_sync if f not in payload]
+            return False, f"部分更新文件下载失败：{', '.join(missing)}"
+
+        # 先全部写入同目录临时文件，再统一原子替换，缩短目标文件处于半写状态的时间。
+        pid = os.getpid()
+        for fname, content in payload.items():
             target = APP_DIR / fname
-            target.write_bytes(content)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_name(f".{target.name}.{pid}.tmp")
+            temp_files.append((tmp, target))
+            tmp.write_bytes(content)
+
+        for tmp, target in temp_files:
+            os.replace(tmp, target)
+        temp_files.clear()
 
         return True, f"已从 GitHub ({repo}) 同步最新版本 (v{info.remote_version})！"
     except Exception as exc:
-        return False, f"在线更新失败：{exc}"
+        return False, format_user_error(exc, context="update")
+    finally:
+        for tmp, _target in temp_files:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
 
 
 def restart_application() -> None:

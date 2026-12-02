@@ -1,7 +1,8 @@
 import json
 import re
 import sqlite3
-from contextlib import closing
+import threading
+from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -40,34 +41,106 @@ def format_elapsed(seconds: float) -> str:
     return f"{days}天{rem_hours}小时" if rem_hours > 0 else f"{days}天"
 
 
+class _ConnectionContext:
+    """轻量级非断开上下文包装器。
+
+    退出 with 块时不关闭物理连接（由线程本地缓存复用），仅在异常时回滚；
+    正常退出时若仍有未提交事务则提交，保证既有 ``with storage._connect()``
+    调用方式的行为稳定。
+    """
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+
+    def __enter__(self) -> sqlite3.Connection:
+        return self._conn
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        try:
+            if exc_type is not None:
+                self._conn.rollback()
+            elif self._conn.in_transaction:
+                self._conn.commit()
+        except sqlite3.Error:
+            try:
+                self._conn.rollback()
+            except sqlite3.Error:
+                pass
+        return False
+
+
 class VocabStorage:
-    """管理生词、短语、历史例句及复习卡片状态机的 SQLite 存储层。"""
+    """管理生词、短语、历史例句及复习卡片状态机的 SQLite 存储层。
+
+    每个线程持有自己的持久 SQLite 连接（线程本地缓存），避免每次读写都
+    重新建立连接、重复执行 PRAGMA；WAL 模式仍保证多线程读写互不阻塞。
+    """
 
     def __init__(self, db_path: Optional[Path] = None) -> None:
         self._explicit_db_path = db_path
-        self._initialized_paths: set[Path] = set()
+        self._local = threading.local()
+        self._init_lock = threading.Lock()
         self._init_db()
 
     @property
     def db_path(self) -> Path:
         return self._explicit_db_path if self._explicit_db_path is not None else get_db_path()
 
-    def _connect(self):
-        current_path = self.db_path
-        current_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(current_path)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        conn.execute("PRAGMA foreign_keys=ON;")
-        if current_path not in self._initialized_paths:
-            self._initialized_paths.add(current_path)
-            self._ensure_schema(conn)
-        return closing(conn)
+    # ------------------------------------------------------------------
+    # 连接生命周期
+    # ------------------------------------------------------------------
+    def _resolved_path(self) -> Path:
+        path = self.db_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            return path.resolve()
+        except OSError:
+            return path.absolute()
+
+    def _close_thread_connection(self) -> None:
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+        self._local.conn = None
+        self._local.conn_path = None
+
+    def _connection(self) -> sqlite3.Connection:
+        current_path = self._resolved_path()
+        conn = getattr(self._local, "conn", None)
+        conn_path = getattr(self._local, "conn_path", None)
+        if conn is not None and conn_path != current_path:
+            self._close_thread_connection()
+            conn = None
+
+        if conn is None:
+            conn = sqlite3.connect(str(current_path))
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            conn.execute("PRAGMA temp_store=MEMORY;")
+            self._local.conn = conn
+            self._local.conn_path = current_path
+            # 每个新连接首次建立时确认一次表与索引（全部 IF NOT EXISTS），
+            # 之后该线程的调用直接复用连接，不再执行 PRAGMA / DDL。
+            with self._init_lock:
+                self._ensure_schema(conn)
+        return conn
+
+    def _connect(self) -> _ConnectionContext:
+        """返回线程本地持久连接的上下文包装器；退出 with 时不关闭连接。"""
+        return _ConnectionContext(self._connection())
+
+    def close(self) -> None:
+        """关闭当前线程缓存的连接（目录迁移或程序退出前调用）。"""
+        self._close_thread_connection()
 
     def _init_db(self) -> None:
-        with self._connect() as conn:
-            self._ensure_schema(conn)
+        with self._connect():
+            pass
 
     def _ensure_schema(self, conn: sqlite3.Connection) -> None:
         conn.executescript(
@@ -98,9 +171,13 @@ class VocabStorage:
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_sentences_vocab_id ON sentences(vocab_id);
+                CREATE INDEX IF NOT EXISTS idx_vocab_state_id ON vocab(card_state, id DESC);
                 """
             )
 
+    # ------------------------------------------------------------------
+    # 查询与写入
+    # ------------------------------------------------------------------
     def get_by_term(self, term: str) -> Optional[Dict[str, Any]]:
         """根据单词或短语查询本地记录（含已软删除记录及全部历史例句）。"""
         key = normalize_term(term)
@@ -297,41 +374,85 @@ class VocabStorage:
             conn.commit()
 
     def list_active_cards(self) -> List[Dict[str, Any]]:
-        """获取所有未删除的复习卡片（按状态优先级与时间排序）。"""
+        """批量获取所有未删除卡片及其例句（固定 2 条 SQL，无 N+1 查询）。"""
+        now_dt = datetime.now(timezone.utc)
         with self._connect() as conn:
-            rows = conn.execute(
+            vocab_rows = conn.execute(
                 "SELECT * FROM vocab WHERE card_state != 'deleted' ORDER BY id DESC"
             ).fetchall()
-            cards = [self._enrich_row(conn, dict(r)) for r in rows]
+            sentence_rows = conn.execute(
+                "SELECT s.* FROM sentences s "
+                "INNER JOIN vocab v ON v.id = s.vocab_id "
+                "WHERE v.card_state != 'deleted' "
+                "ORDER BY s.id DESC"
+            ).fetchall()
+
+        sentences_by_vocab: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+        for row in sentence_rows:
+            sentences_by_vocab[row["vocab_id"]].append(dict(row))
+
+        cards = [
+            self._enrich_row(
+                None,
+                dict(row),
+                sentences=sentences_by_vocab.get(row["id"], []),
+                now_dt=now_dt,
+            )
+            for row in vocab_rows
+        ]
         # 排序优先级：红框(超期) -> 黄框(又回来啦) -> 蓝框(正常)
         priority = {"red": 0, "yellow": 1, "blue": 2}
         cards.sort(key=lambda c: (priority.get(c["box_color"], 3), -c["id"]))
         return cards
 
     def _enrich_row(
-        self, conn: sqlite3.Connection, data: Dict[str, Any]
+        self,
+        conn: Optional[sqlite3.Connection],
+        data: Dict[str, Any],
+        sentences: Optional[List[Dict[str, Any]]] = None,
+        now_dt: Optional[datetime] = None,
     ) -> Dict[str, Any]:
-        """解析 JSON 字段、关联例句列表，并计算当前卡片框颜色与距离上次复习时间。"""
+        """解析 JSON 字段、关联例句，并计算卡片框颜色与距离上次复习时间。"""
         try:
             data["meanings"] = json.loads(data.get("meanings_json") or "[]")
         except Exception:
             data["meanings"] = []
 
-        sents = conn.execute(
-            "SELECT * FROM sentences WHERE vocab_id = ? ORDER BY id DESC",
-            (data["id"],),
-        ).fetchall()
-        data["sentences"] = [dict(s) for s in sents]
+        if sentences is None:
+            if conn is None:
+                sentences = []
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM sentences WHERE vocab_id = ? ORDER BY id DESC",
+                    (data["id"],),
+                ).fetchall()
+                sentences = [dict(s) for s in rows]
+        data["sentences"] = sentences
 
-        now_dt = datetime.now(timezone.utc)
+        # 纯文本检索字段：只拼接真实词条、音标、词性值与释义，不包含
+        # JSON 结构符或 "meanings"/"pos" 等键名，避免搜索误命中全部卡片。
+        blob_parts: List[str] = [str(data.get("term") or ""), str(data.get("phonetic") or "")]
+        for item in data.get("meanings") or []:
+            if isinstance(item, dict):
+                pos = str(item.get("pos") or "").strip()
+                meaning = str(item.get("meaning") or "").strip()
+                if pos:
+                    blob_parts.append(pos)
+                if meaning:
+                    blob_parts.append(meaning)
+            elif isinstance(item, str) and item.strip():
+                blob_parts.append(item.strip())
+        data["search_blob"] = " ".join(part for part in blob_parts if part).lower()
+
+        effective_now = now_dt or datetime.now(timezone.utc)
         try:
             last_dt = datetime.fromisoformat(data["last_reviewed_at"])
             if last_dt.tzinfo is None:
                 last_dt = last_dt.replace(tzinfo=timezone.utc)
         except Exception:
-            last_dt = now_dt
+            last_dt = effective_now
 
-        elapsed_sec = max(0.0, (now_dt - last_dt).total_seconds())
+        elapsed_sec = max(0.0, (effective_now - last_dt).total_seconds())
         days_since = elapsed_sec / 86400.0
         data["elapsed_sec"] = elapsed_sec
         data["days_since"] = days_since

@@ -1,5 +1,7 @@
 from datetime import datetime, timedelta, timezone
+import json
 from pathlib import Path
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -12,6 +14,35 @@ from extractor import (
 )
 from llm_service import LLMService, process_selection
 from storage import VocabStorage
+
+
+@pytest.fixture(autouse=True)
+def isolated_config(tmp_path: Path, monkeypatch):
+    import config
+
+    app_dir = tmp_path / "app_dir"
+    app_dir.mkdir()
+    monkeypatch.setattr(config, "APP_DIR", app_dir)
+    monkeypatch.setattr(config, "CONFIG_PATH", app_dir / "config.json")
+    monkeypatch.setattr(config, "_CONFIG_CACHE", None)
+    return config
+
+
+def _pump_until(predicate, timeout: float = 5.0) -> bool:
+    """在 Qt 主线程事件循环中等待异步回调完成（测试辅助）。"""
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance()
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if app is not None:
+            app.processEvents()
+        if predicate():
+            return True
+        time.sleep(0.01)
+    if app is not None:
+        app.processEvents()
+    return bool(predicate())
 
 
 def test_classify_selection():
@@ -239,90 +270,6 @@ def test_phrase_judgment_and_sentence_limit(tmp_path: Path):
         assert res_s.direct_translation == "人工智能正在深刻改变软件工程的未来。"
 
 
-def test_ui_components_smoke(tmp_path: Path):
-    import sys
-    from PySide6.QtCore import QPoint
-    from PySide6.QtWidgets import QApplication
-    from ui_floating import FloatingTIcon, TranslationPopup
-    from ui_review import ReviewMainWindow
-
-    app = QApplication.instance() or QApplication(sys.argv)
-    db_file = tmp_path / "test_ui.db"
-    storage = VocabStorage(db_path=db_file)
-
-    # 插入蓝框、红框、黄框三条测试数据
-    c1 = storage.save_new_vocab(
-        term="serendipity",
-        term_type="word",
-        phonetic="/ˌser.ənˈdɪp.ə.ti/",
-        meanings=[{"pos": "n.", "meaning": "意外发现珍奇事物的本领；机缘巧合"}],
-        sentence="Finding that rare book was pure serendipity.",
-        sentence_translation="找到那本珍本纯属机缘巧合。",
-        usage_note="作不可数名词，表示意外的好运。",
-    )
-    c2 = storage.save_new_vocab(
-        term="by leaps and bounds",
-        term_type="phrase",
-        phonetic="/baɪ liːps ænd baʊndz/",
-        meanings=[{"pos": "", "meaning": "突飞猛进；极其迅速地"}],
-        sentence="Her English has improved by leaps and bounds.",
-        sentence_translation="她的英语突飞猛进。",
-        usage_note="作状语修饰动词 improved。",
-    )
-    # 将 c2 设为 9 天前（验证红色卡片框）
-    nine_days_ago = (datetime.now(timezone.utc) - timedelta(days=9)).isoformat()
-    with storage._connect() as conn:
-        conn.execute(
-            "UPDATE vocab SET last_reviewed_at = ? WHERE id = ?",
-            (nine_days_ago, c2["id"]),
-        )
-        conn.commit()
-
-    # 将 c1 软删除再增量更新（验证黄色卡片框 "又回来啦"）
-    storage.soft_delete_card(c1["id"])
-    storage.incremental_update(
-        term="serendipity",
-        sentence="It was serendipity that we met at the airport.",
-        sentence_translation="我们在机场相遇真是巧合。",
-        usage_note="it was serendipity that... 句型。",
-    )
-
-    win = ReviewMainWindow(storage=storage)
-    assert len(win._card_widgets) == 2
-    assert win._card_widgets[c1["id"]].data["box_color"] == "yellow"
-    assert win._card_widgets[c2["id"]].data["box_color"] == "red"
-
-    # 展开例句
-    card_w1 = win._card_widgets[c1["id"]]
-    card_w1._toggle_sentences()
-    assert card_w1._expanded is True
-
-    # 模拟点击黄框卡片打卡复习 -> 变回蓝框
-    win._on_card_reviewed(c1["id"])
-    assert win._card_widgets[c1["id"]].data["box_color"] == "blue"
-    assert win._card_widgets[c1["id"]].data["review_count"] == 1
-
-    # 测试悬浮 T 图标与翻译弹窗渲染
-    t_icon = FloatingTIcon()
-    t_icon.show_near(QPoint(200, 200), 0.78)
-    t_icon.hide()
-
-    popup = TranslationPopup()
-    ctx = SelectionContext(
-        selected_text="serendipity",
-        selection_type="word",
-        word_count=1,
-        sentence="",
-        sentence_word_count=65,
-        sentence_over_limit=True,
-        sentence_limit=50,
-        source_app="word",
-    )
-    popup.show_loading(QPoint(220, 220), ctx)
-    assert not popup.warning_lbl.isHidden()
-    popup.hide()
-
-
 def test_updater_version_comparison():
     from updater import is_newer_version
 
@@ -332,7 +279,71 @@ def test_updater_version_comparison():
     assert is_newer_version("0.9.9", "1.0.0") is False
 
 
-def test_fetch_available_models_and_settings_combo():
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        (403, "拒绝访问"),
+        (404, "找不到 GitHub 更新文件"),
+        (429, "请求过于频繁"),
+        (None, "无法连接"),
+    ],
+)
+def test_updater_error_uses_update_context_without_details(
+    status, expected, isolated_config, monkeypatch
+):
+    import httpx
+    import updater
+
+    app_dir = isolated_config.APP_DIR
+    monkeypatch.setattr(updater, "APP_DIR", app_dir)
+    installed_file = app_dir / "main.py"
+    installed_file.write_bytes(b"installed")
+
+    def respond(request):
+        if request.url.path.endswith("/main.py"):
+            return httpx.Response(200, content=b"downloaded")
+        if request.url.host == "raw.githubusercontent.com" and status:
+            return httpx.Response(status, content=b"internal status details")
+        raise httpx.ConnectError("getaddrinfo failed", request=request)
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+
+    checked = updater.check_for_updates()
+    assert checked.has_update is False
+    assert expected in checked.error
+    assert "GitHub" in checked.error
+    for detail in ("Base URL", "API Key", "getaddrinfo", "HTTP", "internal status details"):
+        assert detail not in checked.error
+
+    info = updater.UpdateInfo(True, "1.1.0", "1.2.0", files=["main.py", "updater.py"])
+    assert updater.apply_online_update(info) == (False, checked.error)
+    assert installed_file.read_bytes() == b"installed"
+    assert not (app_dir / "updater.py").exists()
+
+
+def test_updater_keeps_local_config_and_hides_unknown_error_details(
+    isolated_config, monkeypatch
+):
+    from updater import UpdateInfo, apply_online_update
+    from ui_theme import format_user_error
+
+    import updater
+
+    monkeypatch.setattr(updater, "APP_DIR", isolated_config.APP_DIR)
+    isolated_config.save_config({"global_mode": True})
+    before = isolated_config.CONFIG_PATH.read_bytes()
+    info = UpdateInfo(True, "1.1.0", "1.2.0", files=["CONFIG.JSON"])
+    assert apply_online_update(info)[0] is False
+    assert isolated_config.CONFIG_PATH.read_bytes() == before
+    assert "choices" not in format_user_error(KeyError("choices"))
+    assert "internal details" not in format_user_error(RuntimeError("internal details"))
+
+
+def test_fetch_available_models_and_settings_combo(isolated_config):
     import sys
     from PySide6.QtWidgets import QApplication
     import llm_service
@@ -360,36 +371,30 @@ def test_fetch_available_models_and_settings_combo():
         dlg.base_url_edit.setText("https://api.deepseek.com/v1")
         with patch.object(dlg.model_combo, "showPopup"):
             dlg._on_fetch_models()
+            # 拉取模型列表已改为后台任务：等待主线程回调完成后再断言。
+            assert _pump_until(lambda: not dlg._fetching, timeout=5.0)
         items = [dlg.model_combo.itemText(i) for i in range(dlg.model_combo.count())]
         assert items == ["deepseek-chat", "deepseek-reasoner"]
 
 
-def test_custom_data_dir_migration(tmp_path: Path, monkeypatch):
-    import config
-    from storage import VocabStorage
-
-    dir_a = tmp_path / "dir_a"
-    dir_b = tmp_path / "dir_b"
-    dir_a.mkdir()
-    dir_b.mkdir()
-
-    monkeypatch.setattr(config, "APP_DIR", dir_a)
-    monkeypatch.setattr(config, "CONFIG_PATH", dir_a / "config.json")
-    config._CONFIG_CACHE = None
-
+def test_custom_data_dir_migration(tmp_path: Path, isolated_config):
+    target_dir = tmp_path / "custom"
     store = VocabStorage()
-    store.save_new_vocab(
-        term="resilient",
-        term_type="word",
-        phonetic="/rɪˈzɪl.i.ənt/",
-        meanings=[{"pos": "adj.", "meaning": "有韧性的；能迅速恢复的"}],
-    )
-    assert (dir_a / "wtranslator.db").exists()
+    try:
+        store.save_new_vocab(
+            term="resilient",
+            term_type="word",
+            phonetic="/rɪˈzɪl.i.ənt/",
+            meanings=[{"pos": "adj.", "meaning": "有韧性的；能迅速恢复的"}],
+        )
+        assert (isolated_config.APP_DIR / "wtranslator.db").is_file()
 
-    new_db = config.migrate_data_dir(str(dir_b))
-    assert new_db == (dir_b / "wtranslator.db").resolve()
-    assert new_db.exists()
-    assert store.get_by_term("resilient") is not None
+        new_db = isolated_config.migrate_data_dir(str(target_dir))
+        assert new_db == (target_dir / "wtranslator.db").resolve()
+        assert new_db.is_file()
+        assert store.get_by_term("resilient") is not None
+    finally:
+        store.close()
 
 
 def test_correction_mode_flow_and_ui(tmp_path: Path):
@@ -519,6 +524,320 @@ def test_correction_mode_flow_and_ui(tmp_path: Path):
     popup.hide()
 
 
+def test_batch_list_cards_no_n_plus_one_and_clean_search(tmp_path: Path):
+    db_file = tmp_path / "batch.db"
+    storage = VocabStorage(db_path=db_file)
+
+    storage.save_new_vocab(
+        term="resilient",
+        term_type="word",
+        phonetic="/rɪˈzɪl.i.ənt/",
+        meanings=[{"pos": "adj.", "meaning": "有韧性的；能迅速恢复的"}],
+        sentence="She remained resilient after the setback.",
+        sentence_translation="遭遇挫折后她依然坚韧。",
+    )
+    storage.incremental_update(
+        term="resilient",
+        sentence="The resilient material bounced back.",
+        sentence_translation="这种有韧性的材料恢复了原状。",
+    )
+    storage.save_new_vocab(
+        term="harbor",
+        term_type="word",
+        phonetic="/ˈhɑː.bər/",
+        meanings=[{"pos": "n.", "meaning": "港口；避风港"}],
+        sentence="The ship reached the harbor at dawn.",
+        sentence_translation="船在黎明时抵达港口。",
+    )
+    storage.incremental_update(
+        term="harbor",
+        sentence="The old harbor was quiet in winter.",
+        sentence_translation="冬天的老港口很安静。",
+    )
+    storage.save_new_vocab(
+        term="meticulous",
+        term_type="word",
+        phonetic="/məˈtɪk.jə.ləs/",
+        meanings=[{"pos": "adj.", "meaning": "一丝不苟的；非常仔细的"}],
+        sentence="He kept meticulous notes during the experiment.",
+        sentence_translation="他在实验中做了非常仔细的记录。",
+    )
+
+    with storage._connect() as conn:
+        statements = []
+        conn.set_trace_callback(statements.append)
+        try:
+            cards = storage.list_active_cards()
+        finally:
+            conn.set_trace_callback(None)
+
+    # 3 张卡片 + 5 条例句必须一次性完整加载；固定只允许 2 条 SELECT。
+    assert len(cards) == 3
+    assert sum(len(card["sentences"]) for card in cards) == 5
+    assert len(statements) == 2
+    assert all(sql.lstrip().upper().startswith("SELECT") for sql in statements)
+
+    by_term = {card["term"]: card for card in cards}
+    assert len(by_term["resilient"]["sentences"]) == 2
+    assert len(by_term["harbor"]["sentences"]) == 2
+    assert len(by_term["meticulous"]["sentences"]) == 1
+
+    blob = by_term["resilient"]["search_blob"]
+    assert "resilient" in blob
+    assert "有韧性" in blob
+    assert "adj." in blob
+    # 检索字段只能来自真实词条/音标/释义值，不能把 JSON 键名也拼进去。
+    assert "pos" not in blob
+    assert "meaning" not in blob
+    assert "meanings_json" not in blob
+    assert [c["term"] for c in cards if "有韧性" in c["search_blob"]] == ["resilient"]
+    assert [c for c in cards if "pos" in c["search_blob"]] == []
+    assert [c for c in cards if "meaning" in c["search_blob"]] == []
 
 
+def test_data_dir_clear_resets_to_app_dir_and_config_sync(
+    tmp_path: Path, isolated_config
+):
+    from PySide6.QtWidgets import QApplication, QDialog
+    from ui_review import SettingsDialog
+
+    _app = QApplication.instance() or QApplication([])
+    config = isolated_config
+    app_dir = config.APP_DIR
+    other_dir = tmp_path / "other_dir"
+    store = VocabStorage()
+    try:
+        assert (app_dir / "wtranslator.db").is_file()
+        assert store.list_active_cards() == []
+        config.migrate_data_dir(str(other_dir), before_migrate=store.close)
+        store.save_new_vocab(
+            term="resilient",
+            term_type="word",
+            phonetic="/rɪˈzɪl.i.ənt/",
+            meanings=[{"pos": "adj.", "meaning": "有韧性的"}],
+            sentence="The team remained resilient.",
+        )
+        assert json.loads(
+            config.CONFIG_PATH.read_text(encoding="utf-8")
+        )["data_dir"] == str(other_dir.resolve())
+
+        received = []
+        unsubscribe = config.subscribe_config_changed(received.append)
+        try:
+            dlg = SettingsDialog(before_migrate=store.close)
+            assert Path(dlg.data_dir_edit.text()).resolve() == other_dir.resolve()
+            dlg.data_dir_edit.clear()
+            dlg.global_chk.setChecked(True)
+            dlg._on_save()
+            assert dlg.result() == QDialog.DialogCode.Accepted
+
+            cfg_data = json.loads(
+                config.CONFIG_PATH.read_text(encoding="utf-8")
+            )
+            assert cfg_data["data_dir"] == ""
+            assert cfg_data["global_mode"] is True
+            assert store.db_path == app_dir / "wtranslator.db"
+            assert received == [cfg_data]
+
+            reopened = VocabStorage()
+            try:
+                card = reopened.get_by_term("resilient")
+                assert card is not None
+                assert [row["sentence"] for row in card["sentences"]] == [
+                    "The team remained resilient."
+                ]
+            finally:
+                reopened.close()
+        finally:
+            unsubscribe()
+    finally:
+        store.close()
+
+
+def test_switch_to_existing_library_keeps_its_cards_and_resets_widget_pool(
+    tmp_path: Path, isolated_config
+):
+    from PySide6.QtWidgets import QApplication
+    from ui_review import ReviewMainWindow
+
+    _app = QApplication.instance() or QApplication([])
+    target_dir = tmp_path / "existing"
+    target = VocabStorage(db_path=target_dir / "wtranslator.db")
+    try:
+        replacement = target.save_new_vocab(
+            "harbor", "word", "", [], sentence="They reached the harbor."
+        )
+    finally:
+        target.close()
+
+    store = VocabStorage()
+    first = store.save_new_vocab(
+        "resilient", "word", "", [], sentence="The team remained resilient."
+    )
+    extra = store.save_new_vocab("meticulous", "word", "", [])
+    assert first["id"] == replacement["id"]
+
+    win = ReviewMainWindow(storage=store)
+    try:
+        old_card = win._card_widgets[first["id"]]
+        old_card._toggle_sentences()
+        win._search_query = "resilient"
+        win.reload_cards(from_db=False)
+        assert extra["id"] in win._widget_pool
+        assert extra["id"] not in win._card_widgets
+
+        isolated_config.migrate_data_dir(str(target_dir), before_migrate=store.close)
+        win._search_query = ""
+        win.reload_cards()
+
+        assert [card["term"] for card in store.list_active_cards()] == ["harbor"]
+        new_card = win._card_widgets[replacement["id"]]
+        assert new_card is not old_card
+        assert new_card.data["term"] == "harbor"
+        assert new_card._expanded is False
+        assert set(win._widget_pool) == {replacement["id"]}
+    finally:
+        win.close()
+        store.close()
+
+
+def test_lazy_sentence_rendering_and_incremental_card_ops(tmp_path: Path):
+    from PySide6.QtWidgets import QApplication
+    from ui_review import ReviewMainWindow
+
+    _app = QApplication.instance() or QApplication([])
+    storage = VocabStorage(db_path=tmp_path / "lazy.db")
+
+    first = storage.save_new_vocab(
+        term="serendipity",
+        term_type="word",
+        phonetic="/ˌser.ənˈdɪp.ə.ti/",
+        meanings=[{"pos": "n.", "meaning": "机缘巧合"}],
+        sentence="Finding that book was pure serendipity.",
+        sentence_translation="找到那本书纯属机缘巧合。",
+    )
+    storage.soft_delete_card(first["id"])
+    storage.incremental_update(
+        term="serendipity",
+        sentence="It was serendipity that we met.",
+        sentence_translation="我们相遇真是巧合。",
+    )
+    second = storage.save_new_vocab(
+        term="by leaps and bounds",
+        term_type="phrase",
+        phonetic="/baɪ liːps ænd baʊndz/",
+        meanings=[{"pos": "", "meaning": "突飞猛进"}],
+        sentence="Her English improved by leaps and bounds.",
+    )
+    nine_days_ago = (datetime.now(timezone.utc) - timedelta(days=9)).isoformat()
+    with storage._connect() as conn:
+        conn.execute(
+            "UPDATE vocab SET last_reviewed_at = ? WHERE id = ?",
+            (nine_days_ago, second["id"]),
+        )
+        conn.commit()
+
+    win = ReviewMainWindow(storage=storage)
+    first_card = win._card_widgets[first["id"]]
+    assert len(win._card_widgets) == 2
+    assert first_card.data["box_color"] == "yellow"
+    assert win._card_widgets[second["id"]].data["box_color"] == "red"
+
+    # 默认收起态：不创建任何例句 QLabel。
+    assert first_card.sentences_layout.count() == 0
+    assert first_card._sentences_rendered is False
+    assert first_card.sentences_frame.isHidden()
+
+    first_card._toggle_sentences()
+    assert first_card._expanded is True
+    assert first_card._sentences_rendered is True
+    assert first_card.sentences_layout.count() == 2
+    assert not first_card.sentences_frame.isHidden()
+
+    first_card._toggle_sentences()
+    assert first_card._expanded is False
+    assert first_card.sentences_layout.count() == 0
+    assert first_card.sentences_frame.isHidden()
+
+    # 打卡与移出列表均为局部增量更新，分类计数同步刷新。
+    win._on_card_reviewed(first["id"])
+    assert win._card_widgets[first["id"]].data["box_color"] == "blue"
+    assert win._card_widgets[first["id"]].data["review_count"] == 1
+    assert "(2)" in win.filter_btns["all"].text()
+
+    win._on_card_deleted(first["id"])
+    assert first["id"] not in win._card_widgets
+    assert "(1)" in win.filter_btns["all"].text()
+
+    win._on_card_deleted(second["id"])
+    assert "(0)" in win.filter_btns["all"].text()
+    assert not win._empty_lbl.isHidden()
+
+
+def test_missing_api_key_action_and_viewport_fit(tmp_path: Path):
+    from PySide6.QtCore import QPoint
+    from PySide6.QtWidgets import QApplication
+    from llm_service import TranslationResult
+    from ui_floating import TranslationPopup
+    from ui_review import ReviewMainWindow
+
+    app = QApplication.instance() or QApplication([])
+    storage = VocabStorage(db_path=tmp_path / "viewport.db")
+    ctx = SelectionContext(
+        selected_text="ephemeral",
+        selection_type="word",
+        word_count=1,
+        sentence="",
+        sentence_word_count=65,
+        sentence_over_limit=True,
+        sentence_limit=50,
+        source_app="word",
+    )
+
+    res = process_selection(
+        ctx,
+        storage,
+        {"api_key": "", "base_url": "https://api.example.com/v1", "model": "test"},
+    )
+    assert res.missing_api_key is True
+    assert res.stored is False
+    assert "配置模型服务" in res.error_msg
+    assert len(storage.list_active_cards()) == 0
+
+    popup = TranslationPopup()
+    popup.render_result(TranslationResult(mode="error", term="unavailable"))
+    assert popup.title_lbl.text() == "unavailable"
+    popup.render_result(res)
+    assert popup.title_lbl.text() == ctx.selected_text
+
+    popup.show_loading(QPoint(240, 240), ctx)
+    assert not popup.warning_lbl.isHidden()
+    popup.render_result(res)
+    app.processEvents()
+
+    assert not popup.settings_btn.isHidden()
+    assert "API Key" in popup.badge_lbl.text()
+    assert "配置模型服务" in popup.body_lbl.text()
+
+    requested = []
+    popup.open_settings_requested.connect(lambda: requested.append(True))
+    popup.settings_btn.click()
+    assert requested == [True]
+    assert popup.isHidden()
+
+    win = ReviewMainWindow(storage=storage)
+    try:
+        for width, height in ((1000, 640), (1340, 860)):
+            win.resize(width, height)
+            win.show()
+            app.processEvents()
+            assert win.centralWidget().minimumSizeHint().width() <= width
+            assert (
+                win.cards_container.minimumSizeHint().width()
+                <= win.scroll.viewport().width()
+            )
+            assert not win.scroll.horizontalScrollBar().isVisible()
+    finally:
+        win.close()
+        popup.hide()
 

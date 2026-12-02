@@ -1,8 +1,12 @@
+from contextlib import closing
 import json
+import os
 from pathlib import Path
-import shutil
+import sqlite3
 import sys
-from typing import Any, Dict, Optional, Tuple
+import tempfile
+import threading
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
 def get_app_dir() -> Path:
@@ -59,6 +63,8 @@ PROVIDER_PRESETS = {
 
 # 内存级配置缓存，避免高频读取磁盘影响响应速度
 _CONFIG_CACHE: Optional[Dict[str, Any]] = None
+_CONFIG_LISTENERS: List[Callable[[Dict[str, Any]], None]] = []
+_CONFIG_LISTENERS_LOCK = threading.Lock()
 
 
 def get_current_version() -> str:
@@ -68,10 +74,42 @@ def get_current_version() -> str:
         if v_file.exists():
             try:
                 data = json.loads(v_file.read_text(encoding="utf-8"))
-                return str(data.get("version", "1.0.3"))
+                return str(data.get("version", "1.1.0"))
             except Exception:
                 pass
-    return "1.0.3"
+    return "1.1.0"
+
+
+def subscribe_config_changed(
+    callback: Callable[[Dict[str, Any]], None],
+) -> Callable[[], None]:
+    """订阅配置保存事件，返回取消订阅函数。
+
+    托盘勾选框、主窗口等跨入口状态通过该通知保持同步；单个订阅者抛出
+    异常不会影响其他订阅者，也不会阻断配置落盘。
+    """
+    with _CONFIG_LISTENERS_LOCK:
+        _CONFIG_LISTENERS.append(callback)
+
+    def _unsubscribe() -> None:
+        with _CONFIG_LISTENERS_LOCK:
+            try:
+                _CONFIG_LISTENERS.remove(callback)
+            except ValueError:
+                pass
+
+    return _unsubscribe
+
+
+def _notify_config_changed(cfg: Dict[str, Any]) -> None:
+    with _CONFIG_LISTENERS_LOCK:
+        listeners = list(_CONFIG_LISTENERS)
+    for listener in listeners:
+        try:
+            listener(dict(cfg))
+        except Exception:
+            # 界面同步失败不应影响配置保存本身。
+            pass
 
 
 def load_config(force_reload: bool = False) -> Dict[str, Any]:
@@ -95,14 +133,24 @@ def load_config(force_reload: bool = False) -> Dict[str, Any]:
 
 
 def save_config(cfg: Dict[str, Any]) -> None:
-    """保存配置到安装目录下的 config.json 并更新内存缓存。"""
+    """保存配置到安装目录下的 config.json、更新缓存并广播变更。"""
     global _CONFIG_CACHE
     merged = DEFAULT_CONFIG.copy()
     merged.update(cfg)
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(merged, ensure_ascii=False, indent=2)
+    tmp_path = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
+    try:
+        tmp_path.write_text(payload, encoding="utf-8")
+        os.replace(tmp_path, CONFIG_PATH)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
     _CONFIG_CACHE = merged
-    CONFIG_PATH.write_text(
-        json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    _notify_config_changed(merged)
 
 
 def get_data_dir() -> Path:
@@ -128,29 +176,86 @@ def get_db_path() -> Path:
     return get_data_dir() / "wtranslator.db"
 
 
-def migrate_data_dir(new_dir_str: str) -> Path:
-    """
-    将数据库安全迁移至新的存储目录（使用 SQLite 原生 Online Backup API 完整拷贝主库与 WAL 日志）。
-    """
-    import sqlite3
+def _restore_empty_db(source: Path, target: Path) -> None:
+    """在同一事务中确认目标词库为空并复制记录，保留目标库的表结构。"""
+    with closing(sqlite3.connect(target.as_uri() + "?mode=rw", uri=True)) as conn, conn:
+        conn.execute("ATTACH DATABASE ? AS previous", (source.as_uri() + "?mode=ro",))
+        conn.execute("BEGIN IMMEDIATE")
+        tables = conn.execute(
+            "SELECT COUNT(*) FROM main.sqlite_master "
+            "WHERE type = 'table' AND name IN ('vocab', 'sentences')"
+        ).fetchone()[0]
+        if tables != 2 or conn.execute(
+            "SELECT EXISTS(SELECT 1 FROM main.vocab) "
+            "OR EXISTS(SELECT 1 FROM main.sentences)"
+        ).fetchone()[0]:
+            return
+        conn.execute("INSERT INTO main.vocab SELECT * FROM previous.vocab")
+        conn.execute("INSERT INTO main.sentences SELECT * FROM previous.sentences")
 
-    old_db = get_db_path()
-    target_dir = Path(new_dir_str.strip()) if new_dir_str.strip() else APP_DIR
-    target_dir.mkdir(parents=True, exist_ok=True)
-    new_db = target_dir.resolve() / "wtranslator.db"
 
-    if old_db.exists() and old_db.resolve() != new_db.resolve() and not new_db.exists():
-        src_conn = sqlite3.connect(old_db)
-        dst_conn = sqlite3.connect(new_db)
+def _copy_vocab_db(source: Path, target: Path) -> None:
+    if target.exists():
+        _restore_empty_db(source, target)
+        return
+
+    with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".db", delete=False) as tmp:
+        staged_db = Path(tmp.name)
+    try:
+        with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as src:
+            with closing(sqlite3.connect(staged_db)) as dst:
+                src.backup(dst)
         try:
-            with dst_conn:
-                src_conn.backup(dst_conn)
-        finally:
-            dst_conn.close()
-            src_conn.close()
+            # 安装目录在备份期间可能已有词库，发布时要求目标路径仍为空。
+            if os.name == "nt":
+                staged_db.rename(target)
+            else:
+                target.hardlink_to(staged_db)
+        except FileExistsError:
+            _restore_empty_db(source, target)
+    finally:
+        staged_db.unlink(missing_ok=True)
+
+
+def migrate_data_dir(
+    new_dir_str: str,
+    before_migrate: Optional[Callable[[], None]] = None,
+    *,
+    config_updates: Optional[Dict[str, Any]] = None,
+) -> Path:
+    """
+    将数据库安全迁移至新的存储目录。
+
+    - 传入空字符串、全空白或与 APP_DIR 相同的路径时，恢复到程序安装目录，
+      并把配置中的 data_dir 归一化为 ""；
+    - 切换数据库前调用可选钩子，允许存储层关闭当前线程的连接；
+    - 备份到新文件，或在目标是空初始化词库时回填记录；
+    - 将数据目录与同批设置一次性保存并广播。
+    """
+    cleaned = (new_dir_str or "").strip()
+    app_dir = APP_DIR.resolve()
+    if cleaned:
+        target_dir = Path(cleaned).expanduser()
+        try:
+            target_dir = target_dir.resolve()
+        except OSError:
+            target_dir = Path(cleaned).absolute()
+    else:
+        target_dir = app_dir
+
+    new_db = target_dir / "wtranslator.db"
+    old_db = get_db_path().resolve()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    if old_db != new_db.resolve():
+        if before_migrate is not None:
+            before_migrate()
+        if old_db.is_file():
+            _copy_vocab_db(old_db, new_db)
 
     cfg = load_config().copy()
-    cfg["data_dir"] = "" if target_dir.resolve() == APP_DIR.resolve() else str(target_dir.resolve())
+    if config_updates is not None:
+        cfg.update(config_updates)
+    cfg["data_dir"] = "" if target_dir == app_dir else str(target_dir)
     save_config(cfg)
     return new_db
 
@@ -179,9 +284,9 @@ def ensure_app_ico() -> Path:
     rect = QRect(16, 16, 224, 224)
     path = QPainterPath()
     path.addRoundedRect(rect, 52, 52)
-    painter.fillPath(path, QColor(72, 99, 128))
+    painter.fillPath(path, QColor(63, 85, 107))
 
-    pen = QPen(QColor(156, 176, 198, 200), 6)
+    pen = QPen(QColor(168, 184, 200, 200), 6)
     painter.setPen(pen)
     painter.drawPath(path)
 

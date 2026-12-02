@@ -11,6 +11,15 @@ import win32gui
 import win32process
 
 WORD_REGEX = re.compile(r"[A-Za-z]+(?:['’-][A-Za-z]+)*")
+# 取词热路径预编译：避免每次划词重复解析正则表达式。
+MULTI_SENTENCE_REGEX = re.compile(r"[.?!;。？！；]\s+\S")
+TRAILING_WORD_REGEX = re.compile(r"([A-Za-z.]+)$")
+SINGLE_LETTER_ABBR_REGEX = re.compile(r"[a-z]\.")
+WHITESPACE_REGEX = re.compile(r"\s+")
+
+# 前台窗口判定缓存：同一窗口句柄无需重复 OpenProcess / QueryFullProcessImageNameW。
+_foreground_hwnd: int = 0
+_foreground_is_word: bool = False
 
 # 常见缩写词集合（带句号但不代表句尾）
 ABBREVIATIONS = {
@@ -68,7 +77,7 @@ def classify_selection(text: str) -> Tuple[str, int]:
         return "sentence", 0
 
     # 如果包含换行符或明显的多句标点，直接归为句子/段落
-    if "\n" in cleaned or re.search(r"[.?!;。？！；]\s+\S", cleaned):
+    if "\n" in cleaned or MULTI_SENTENCE_REGEX.search(cleaned):
         return "sentence", n_words
 
     if n_words == 1:
@@ -97,13 +106,13 @@ def _is_sentence_boundary(text: str, dot_idx: int) -> bool:
 
     # 提取句号前的词检查是否为常见缩写（如 Mr. / e.g. / U.S.）
     before = text[: dot_idx + 1].rstrip()
-    token_match = re.search(r"([A-Za-z.]+)$", before)
+    token_match = TRAILING_WORD_REGEX.search(before)
     if token_match:
         token = token_match.group(1).lower()
         if token in ABBREVIATIONS:
             return False
         # 单字母缩写如 "J. K. Rowling"
-        if re.fullmatch(r"[a-z]\.", token):
+        if SINGLE_LETTER_ABBR_REGEX.fullmatch(token):
             return False
 
     # 句号后面如果紧跟小写字母（无空格或有空格但小写），通常不是句末
@@ -148,38 +157,52 @@ def extract_enclosing_sentence(
             break
 
     sentence = paragraph[sent_start:sent_end].strip()
-    return re.sub(r"\s+", " ", sentence)
+    return WHITESPACE_REGEX.sub(" ", sentence)
+
+
+def _detect_word_foreground(hwnd: int) -> bool:
+    cls_name = win32gui.GetClassName(hwnd)
+    if cls_name in ("OpusApp", "KWPSFrame"):
+        return True
+
+    _, pid = win32process.GetWindowThreadProcessId(hwnd)
+    if not pid:
+        return False
+    h_proc = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+    if not h_proc:
+        return False
+    try:
+        buf = ctypes.create_unicode_buffer(260)
+        size = ctypes.c_ulong(260)
+        if ctypes.windll.kernel32.QueryFullProcessImageNameW(
+            h_proc, 0, buf, ctypes.byref(size)
+        ):
+            exe_name = buf.value.rsplit("\\", 1)[-1].lower()
+            return exe_name in ("winword.exe", "wps.exe")
+    finally:
+        ctypes.windll.kernel32.CloseHandle(h_proc)
+    return False
 
 
 def is_word_foreground() -> bool:
     """
     微秒级检查当前活动窗口是否为 Microsoft Word（或 WPS 文字）。
-    优先通过 Win32 窗口类名 'OpusApp' 零开销判定，回退到原生进程名查询。
+    优先通过 Win32 窗口类名 'OpusApp' 零开销判定，回退到原生进程名查询；
+    同一前台窗口句柄的结果会被缓存，避免轮询时反复打开进程。
     """
+    global _foreground_hwnd, _foreground_is_word
     try:
         hwnd = win32gui.GetForegroundWindow()
         if not hwnd:
+            _foreground_hwnd = 0
+            _foreground_is_word = False
             return False
-        cls_name = win32gui.GetClassName(hwnd)
-        if cls_name in ("OpusApp", "KWPSFrame"):
-            return True
-
-        _, pid = win32process.GetWindowThreadProcessId(hwnd)
-        if not pid:
-            return False
-        h_proc = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
-        if not h_proc:
-            return False
-        try:
-            buf = ctypes.create_unicode_buffer(260)
-            size = ctypes.c_ulong(260)
-            if ctypes.windll.kernel32.QueryFullProcessImageNameW(
-                h_proc, 0, buf, ctypes.byref(size)
-            ):
-                exe_name = buf.value.rsplit("\\", 1)[-1].lower()
-                return exe_name in ("winword.exe", "wps.exe")
-        finally:
-            ctypes.windll.kernel32.CloseHandle(h_proc)
+        if hwnd == _foreground_hwnd:
+            return _foreground_is_word
+        result = _detect_word_foreground(hwnd)
+        _foreground_hwnd = hwnd
+        _foreground_is_word = result
+        return result
     except Exception:
         pass
     return False
@@ -302,9 +325,11 @@ def _extract_from_clipboard() -> Optional[Tuple[str, str]]:
     user32.keybd_event(VK_C, 0, KEYEVENTF_KEYUP, 0)
     user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
 
+    # 最多 18 × 10ms 短步进轮询：一旦剪贴板出现新内容立即读取并还原，
+    # 把全局划词的固定等待从约 200ms 压到通常 20–60ms。
     copied = sentinel
-    for _ in range(8):
-        time.sleep(0.025)
+    for _ in range(18):
+        time.sleep(0.01)
         copied = _get_clipboard_text()
         if copied != sentinel:
             break

@@ -1,12 +1,89 @@
+from collections import OrderedDict
 from dataclasses import dataclass, field
+import atexit
+import copy
 import json
+from pathlib import Path
 import re
-from typing import Any, Dict, List
+import sys
+import threading
+from typing import Any, Dict, List, Optional
 
 import httpx
 
+# OTA 兼容：旧版 main.py 的 hot_modules 不认识后来新增的根目录模块。
+# 本模块会被旧版热更新加载，因此先把安装目录加入 sys.path，确保
+# `ui_theme` 等新模块能从 APP_DIR 被导入，而不是回退失败。
+_APP_DIR = Path(__file__).resolve().parent
+if str(_APP_DIR) not in sys.path:
+    sys.path.insert(0, str(_APP_DIR))
+
 from extractor import SelectionContext
 from storage import VocabStorage
+from ui_theme import MISSING_API_KEY_MESSAGE, format_user_error
+
+# ---------------------------------------------------------------------------
+# HTTP 连接池与轻量结果缓存
+# ---------------------------------------------------------------------------
+_CLIENTS: Dict[float, httpx.Client] = {}
+_CLIENTS_LOCK = threading.Lock()
+_HTTP_LIMITS = httpx.Limits(max_keepalive_connections=6, max_connections=12)
+
+_CACHE_LOCK = threading.Lock()
+_CACHE_MAX = 32
+_RESULT_CACHE: "OrderedDict[tuple, Dict[str, Any]]" = OrderedDict()
+
+
+def _get_http_client(timeout: float = 25.0) -> httpx.Client:
+    """按超时配置复用持久 httpx.Client，消除每次查词的 TCP/TLS 握手。"""
+    key = float(timeout)
+    with _CLIENTS_LOCK:
+        client = _CLIENTS.get(key)
+        if client is None or client.is_closed:
+            client = httpx.Client(
+                timeout=key,
+                limits=_HTTP_LIMITS,
+                follow_redirects=True,
+            )
+            _CLIENTS[key] = client
+        return client
+
+
+def _close_http_clients() -> None:
+    with _CLIENTS_LOCK:
+        clients = list(_CLIENTS.values())
+        _CLIENTS.clear()
+    for client in clients:
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
+atexit.register(_close_http_clients)
+
+
+def _cache_get(key: tuple) -> Optional[Dict[str, Any]]:
+    with _CACHE_LOCK:
+        value = _RESULT_CACHE.get(key)
+        if value is None:
+            return None
+        _RESULT_CACHE.move_to_end(key)
+        return copy.deepcopy(value)
+
+
+def _cache_put(key: tuple, value: Dict[str, Any]) -> None:
+    with _CACHE_LOCK:
+        _RESULT_CACHE[key] = copy.deepcopy(value)
+        _RESULT_CACHE.move_to_end(key)
+        while len(_RESULT_CACHE) > _CACHE_MAX:
+            _RESULT_CACHE.popitem(last=False)
+
+
+def clear_result_cache() -> None:
+    """清空直译/纠错结果缓存（设置变更或测试隔离时可调用）。"""
+    with _CACHE_LOCK:
+        _RESULT_CACHE.clear()
 
 
 @dataclass
@@ -30,6 +107,7 @@ class TranslationResult:
     verdict: str = ""
     correction_analysis: str = ""
     alternatives: List[Dict[str, str]] = field(default_factory=list)
+    missing_api_key: bool = False
 
 
 def _parse_json_object(raw: str) -> Dict[str, Any]:
@@ -83,7 +161,7 @@ class LLMService:
 
     def _chat(self, system_prompt: str, user_prompt: str, json_mode: bool = True) -> str:
         if not self.api_key:
-            raise RuntimeError("尚未配置 API Key，请点击系统托盘或复习界面的【设置】填入 API Key。")
+            raise RuntimeError(MISSING_API_KEY_MESSAGE)
 
         url = f"{self.base_url}/chat/completions"
         headers = {
@@ -101,15 +179,15 @@ class LLMService:
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
 
-        with httpx.Client(timeout=25.0) as client:
+        client = _get_http_client(25.0)
+        resp = client.post(url, headers=headers, json=payload)
+        # 若部分兼容接口不支持 response_format，自动降级重试一次
+        if resp.status_code == 400 and json_mode:
+            payload.pop("response_format", None)
             resp = client.post(url, headers=headers, json=payload)
-            # 若部分兼容接口不支持 response_format，自动降级重试一次
-            if resp.status_code == 400 and json_mode:
-                payload.pop("response_format", None)
-                resp = client.post(url, headers=headers, json=payload)
-            resp.raise_for_status()
-            data = resp.json()
-            return data["choices"][0]["message"]["content"]
+        resp.raise_for_status()
+        data = resp.json()
+        return data["choices"][0]["message"]["content"]
 
     def query_word(self, word: str, sentence: str = "") -> Dict[str, Any]:
         """
@@ -206,9 +284,17 @@ class LLMService:
         """
         【句子与段落直接翻译接口】
         直接返回流畅、准确的中文译文，不进行结构化入库。
+        相同句段在短时间内重复点选时直接复用内存缓存，避免重复等待与计费。
         """
+        cache_key = ("translate", self.base_url, self.model, text, "")
+        cached = _cache_get(cache_key)
+        if cached is not None:
+            return str(cached.get("translation") or "")
+
         sys_prompt = "你是专业英汉翻译专家。请直接将用户提供的英文句子或段落翻译为自然、准确、地道的中文，不要输出多余的解释。"
-        return self._chat(sys_prompt, text, json_mode=False).strip()
+        translation = self._chat(sys_prompt, text, json_mode=False).strip()
+        _cache_put(cache_key, {"translation": translation})
+        return translation
 
     def query_correction(self, term: str, sentence: str = "") -> Dict[str, Any]:
         """
@@ -272,6 +358,21 @@ class LLMService:
         }
 
 
+def _missing_key_result(ctx: SelectionContext) -> TranslationResult:
+    """未配置 API Key 时返回可直接渲染的友好状态，不发起网络与入库。"""
+    sentence = ctx.sentence or (
+        ctx.selected_text if ctx.selection_type == "sentence" else ""
+    )
+    return TranslationResult(
+        mode="error",
+        term=ctx.selected_text,
+        sentence=sentence,
+        error_msg=MISSING_API_KEY_MESSAGE,
+        stored=False,
+        missing_api_key=True,
+    )
+
+
 def process_correction(
     ctx: SelectionContext,
     cfg: Dict[str, Any],
@@ -281,16 +382,42 @@ def process_correction(
     自动结合所选词与所在句子，判断在此处使用是否合适，不论合适与否都给出可替代词。
     在该功能中绝不存单词到单词本 (stored=False)。
     """
+    api_key = str(cfg.get("api_key", "") or "").strip()
+    if not api_key:
+        return _missing_key_result(ctx)
+
+    sentence = ctx.sentence or (
+        ctx.selected_text if ctx.selection_type == "sentence" else ""
+    )
+    cache_key = (
+        "correction",
+        str(cfg.get("base_url", "")).rstrip("/"),
+        str(cfg.get("model", "")),
+        ctx.selected_text,
+        sentence,
+    )
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return TranslationResult(
+            mode="correction",
+            term=ctx.selected_text,
+            sentence=sentence,
+            sentence_translation=str(cached.get("sentence_translation") or ""),
+            is_appropriate=bool(cached.get("is_appropriate", True)),
+            verdict=str(cached.get("verdict") or ""),
+            correction_analysis=str(cached.get("analysis") or ""),
+            alternatives=list(cached.get("alternatives") or []),
+            stored=False,
+        )
+
     llm = LLMService(
-        api_key=cfg.get("api_key", ""),
+        api_key=api_key,
         base_url=cfg.get("base_url", ""),
         model=cfg.get("model", ""),
     )
     try:
-        sentence = ctx.sentence or (
-            ctx.selected_text if ctx.selection_type == "sentence" else ""
-        )
         res = llm.query_correction(ctx.selected_text, sentence)
+        _cache_put(cache_key, res)
         return TranslationResult(
             mode="correction",
             term=ctx.selected_text,
@@ -306,8 +433,9 @@ def process_correction(
         return TranslationResult(
             mode="error",
             term=ctx.selected_text,
-            error_msg=str(exc),
+            error_msg=format_user_error(exc),
             stored=False,
+            missing_api_key=False,
         )
 
 
@@ -324,6 +452,9 @@ def process_selection(
     """
     if mode == "correction":
         return process_correction(ctx, cfg)
+
+    if not str(cfg.get("api_key", "") or "").strip():
+        return _missing_key_result(ctx)
 
     llm = LLMService(
         api_key=cfg.get("api_key", ""),
@@ -459,5 +590,6 @@ def process_selection(
         return TranslationResult(
             mode="error",
             term=ctx.selected_text,
-            error_msg=str(exc),
+            error_msg=format_user_error(exc),
+            missing_api_key=False,
         )

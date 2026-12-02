@@ -15,7 +15,7 @@ if errorlevel 1 (
 if exist "dist\WTranslator.exe" del /f /q "dist\WTranslator.exe"
 
 echo [2/3] Building fast onedir package (dist\WTranslator\WTranslator.exe)...
-"%PY_EXE%" -m PyInstaller --noconfirm --onedir --windowed --name "WTranslator" --icon "app.ico" --add-data "version.json;." --add-data "app.ico;." --hidden-import "win32com.client" --hidden-import "pythoncom" --hidden-import "win32clipboard" --exclude-module numpy --exclude-module scipy --exclude-module matplotlib --exclude-module pandas --exclude-module PIL --exclude-module IPython --exclude-module jupyter --exclude-module zmq --exclude-module tornado --exclude-module openpyxl --exclude-module pypdf --exclude-module fitz --exclude-module h5py --exclude-module psutil --exclude-module pytest main.py
+"%PY_EXE%" -m PyInstaller --noconfirm --onedir --windowed --name "WTranslator" --icon "app.ico" --add-data "version.json;." --add-data "app.ico;." --hidden-import "win32com.client" --hidden-import "pythoncom" --hidden-import "win32clipboard" --hidden-import "ui_theme" --hidden-import "async_tasks" --exclude-module numpy --exclude-module scipy --exclude-module matplotlib --exclude-module pandas --exclude-module PIL --exclude-module IPython --exclude-module jupyter --exclude-module zmq --exclude-module tornado --exclude-module openpyxl --exclude-module pypdf --exclude-module fitz --exclude-module h5py --exclude-module psutil --exclude-module pytest main.py
 
 copy /y "version.json" "dist\WTranslator\version.json" >nul
 copy /y "app.ico" "dist\WTranslator\app.ico" >nul
