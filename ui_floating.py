@@ -7,7 +7,7 @@ import sys
 import time
 from typing import Callable, Optional
 
-from PySide6.QtCore import QPoint, QRect, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QObject, QPoint, QRect, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QCursor,
@@ -38,10 +38,14 @@ if str(_APP_DIR) not in sys.path:
     sys.path.insert(0, str(_APP_DIR))
 
 from async_tasks import TaskRunner
-from config import load_config
+from config import load_config, subscribe_config_changed
+from windows_selection import (
+    Probe, ProbeWorker, SelectionHotkey, foreign_window, UPGRADE_HELP,
+)
 from extractor import (
     SelectionContext,
     capture_selection,
+    make_context,
     has_word_selection_fast,
     is_word_foreground,
 )
@@ -138,6 +142,15 @@ class FloatingTIcon(QWidget):
         self.setWindowOpacity(self._base_opacity)
         # 偏移到鼠标右下方 14px，不遮挡正选中的文字
         target = QPoint(global_pos.x() + 14, global_pos.y() + 14)
+        screen = QApplication.screenAt(global_pos)
+        if screen:
+            area = screen.availableGeometry()
+            if target.x() + self.width() > area.right():
+                target.setX(global_pos.x() - self.width() - 12)
+            if target.y() + self.height() > area.bottom():
+                target.setY(global_pos.y() - self.height() - 12)
+            target.setX(max(area.left(), target.x()))
+            target.setY(max(area.top(), target.y()))
         self.move(target)
         self.show()
         _set_no_activate(int(self.winId()))
@@ -716,18 +729,17 @@ class TranslationPopup(QWidget):
         super().mouseReleaseEvent(event)
 
 
-class SelectionCoordinator:
-    """
-    轻量级划词监听器：
-    检测鼠标拖拽划词或双击选词 -> 弹出半透明 'T' 图标 -> 点击后调用取词与翻译弹窗。
-    异步查询统一由 TaskRunner 调度，快速连点只保留最新结果。
-    """
+class SelectionCoordinator(QObject):
+    """手势探测、快捷键与选区生命周期。只在点击 T/C 后调用模型。"""
+
+    notice = Signal(str)
 
     def __init__(
         self,
         storage: VocabStorage,
         on_open_review: Optional[Callable[[], None]] = None,
     ) -> None:
+        super().__init__()
         self.storage = storage
         self.t_icon = FloatingTIcon()
         self.popup = TranslationPopup(on_open_review=on_open_review)
@@ -735,14 +747,22 @@ class SelectionCoordinator:
         self.t_icon.correction_clicked.connect(self._on_correction_icon_clicked)
 
         self.task_runner = TaskRunner()
-        self._detect_busy = False
         self._was_lbutton_down = False
         self._down_pos = QPoint(0, 0)
         self._down_time = 0.0
         self._last_click_time = 0.0
         self._last_click_pos = QPoint(0, 0)
 
-        self._poll_timer = QTimer()
+        self._serial = 0
+        self._worker = None
+        self._snapshot = None
+        self._source_hwnd = 0
+        self._global = False
+        self._hotkey = SelectionHotkey(self._manual_probe)
+        self._unsubscribe = subscribe_config_changed(self.configure)
+        self.configure(load_config())
+
+        self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(35)
         self._poll_timer.timeout.connect(self._poll_mouse_state)
         self._poll_timer.start()
@@ -766,6 +786,9 @@ class SelectionCoordinator:
             self._was_lbutton_down = True
             self._down_pos = cur_pos
             self._down_time = now
+
+            if not self._is_point_in_widget(cur_pos, self.t_icon):
+                self._invalidate()
 
             # 如果点击在 T 图标或弹窗外部，自动收起
             if self.t_icon.isVisible() and not self._is_point_in_widget(
@@ -795,7 +818,7 @@ class SelectionCoordinator:
             drag_dist = math.hypot(dx, dy)
             hold_dur = now - self._down_time
 
-            is_drag_select = drag_dist >= 12 and hold_dur >= 0.06
+            is_drag_select = drag_dist >= 5 and hold_dur >= 0.03
             is_double_click = (
                 (now - self._last_click_time) <= 0.42
                 and math.hypot(
@@ -811,48 +834,87 @@ class SelectionCoordinator:
             if not (is_drag_select or is_double_click):
                 return
 
-            QTimer.singleShot(45, lambda p=cur_pos: self._try_show_t_icon(p))
+            hwnd, token = foreign_window(), self._serial
+            if hwnd:
+                QTimer.singleShot(45, lambda: self._try_show_t_icon(cur_pos, hwnd, token))
 
-    def _try_show_t_icon(self, pos: QPoint) -> None:
-        if self._detect_busy:
-            return
-        cfg = load_config()
-        global_mode = bool(cfg.get("global_mode", False))
+    def _invalidate(self):
+        self._serial += 1
+        self._snapshot = None
+        self._source_hwnd = 0
+        if self._worker:
+            self._worker.latest = self._serial
+        self.t_icon.hide()
 
-        self._detect_busy = True
+    def configure(self, cfg):
+        self._invalidate()
+        self._global = bool(cfg.get("global_mode"))
+        if not self._global and self._worker:
+            self._worker.stop()
+            self._worker = None
+        if self._global and self._worker is None:
+            try:
+                worker = ProbeWorker()
+                self._worker = worker
+                worker.ready.connect(self._on_probe)
+                worker.failed.connect(self._probe_failed)
+                worker.thread.start()
+            except Exception:
+                QTimer.singleShot(0, lambda: self.notice.emit(UPGRADE_HELP))
         try:
-            if is_word_foreground():
-                if has_word_selection_fast():
-                    self.t_icon.show_near(
-                        pos, float(cfg.get("icon_opacity", 0.78))
-                    )
-            elif global_mode:
-                self.t_icon.show_near(pos, float(cfg.get("icon_opacity", 0.78)))
-        finally:
-            self._detect_busy = False
+            self._hotkey.configure(cfg.get("selection_hotkey", "Ctrl+Alt+T") if self._global else None)
+        except ValueError as exc:
+            QTimer.singleShot(0, lambda msg=str(exc): self.notice.emit(msg))
+
+    def _probe_failed(self, message):
+        if self.sender() is self._worker:
+            self._worker = None
+            self.notice.emit(message)
+
+    def _manual_probe(self):
+        self._invalidate()
+        self._try_show_t_icon(QCursor.pos(), foreign_window(), self._serial, True)
+
+    def _try_show_t_icon(self, pos, hwnd, token, manual=False):
+        if not hwnd or hwnd != foreign_window() or token != self._serial:
+            return
+        if is_word_foreground() and has_word_selection_fast():
+            self._source_hwnd = hwnd
+            self.t_icon.show_near(pos, float(load_config().get("icon_opacity", 0.78)))
+            return
+        if self._global and self._worker:
+            self._worker.submit(Probe(token, hwnd, win32gui.GetCursorPos(), pos,
+                                      manual, int(self.t_icon.winId())))
+        elif manual:
+            self.notice.emit(UPGRADE_HELP)
+
+    def _on_probe(self, request, data, error):
+        if (not self._global or request.token != self._serial
+                or request.hwnd != foreign_window()):
+            return
+        if not data:
+            if request.manual and error:
+                self.notice.emit(error)
+            return
+        self._source_hwnd, self._snapshot = request.hwnd, data
+        self.t_icon.show_near(request.pos, float(load_config().get("icon_opacity", 0.78)))
 
     def _handle_capture(self, icon_pos: QPoint, mode: str) -> None:
-        if self._detect_busy:
+        if not self._source_hwnd or self._source_hwnd != foreign_window():
+            self._invalidate()
             return
         cfg = load_config()
         limit = int(cfg.get("sentence_word_limit", 50))
-        global_mode = bool(cfg.get("global_mode", False))
-
-        self._detect_busy = True
-        try:
-            ctx = capture_selection(
-                sentence_word_limit=limit,
-                global_mode=global_mode,
-                for_correction=(mode == "correction"),
-            )
-        finally:
-            self._detect_busy = False
-
-        if ctx is None or not ctx.selected_text.strip():
-            return
-
-        self.popup.show_loading(icon_pos, ctx, mode=mode)
-        self._schedule_process(ctx, mode, cfg)
+        data = self._snapshot
+        self._invalidate()
+        if data:
+            selected, sentence, source = data
+            ctx = make_context((selected, sentence), source, limit, mode == "correction")
+        else:
+            ctx = capture_selection(limit, for_correction=(mode == "correction"))
+        if ctx and ctx.selected_text.strip():
+            self.popup.show_loading(icon_pos, ctx, mode=mode)
+            self._schedule_process(ctx, mode, cfg)
 
     def _on_t_icon_clicked(self, icon_pos: QPoint) -> None:
         self._handle_capture(icon_pos, "translate")
@@ -866,14 +928,23 @@ class SelectionCoordinator:
         mode: str,
         cfg: Optional[dict] = None,
     ) -> None:
-        active_cfg = cfg or load_config()
+        active_cfg = dict(cfg or load_config())
+        path = self.storage.db_path.resolve()
 
         def _work() -> TranslationResult:
-            return process_selection(ctx, self.storage, active_cfg, mode=mode)
+            local = VocabStorage(path)
+            try:
+                return process_selection(ctx, local, active_cfg, mode=mode)
+            finally:
+                local.close()
+
+        def _show(result):
+            if self.storage.db_path.resolve() == path:
+                self.popup.render_result(result)
 
         self.task_runner.run_latest(
             _work,
-            self.popup.render_result,
+            _show,
             lambda exc: self._render_task_error(ctx, active_cfg, exc),
         )
 
@@ -908,6 +979,11 @@ class SelectionCoordinator:
 
     def shutdown(self) -> None:
         """停止轮询并让未完成异步查询的回调立即失效。"""
+        self._unsubscribe()
+        self._hotkey.close()
+        if self._worker:
+            self._worker.stop()
+            self._worker = None
         try:
             self._poll_timer.stop()
         except Exception:

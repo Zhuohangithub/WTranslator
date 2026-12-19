@@ -1,11 +1,15 @@
+from bisect import bisect_right
+from datetime import datetime
 import html
+import importlib.util
 import os
 from pathlib import Path
 import re
 import sys
 from typing import Any, Callable, Dict, List, Optional
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, Qt, QTimer, Signal
+from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -16,12 +20,14 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QKeySequenceEdit,
     QMainWindow,
     QMessageBox,
     QPushButton,
     QScrollArea,
     QSizePolicy,
     QSpinBox,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -34,10 +40,13 @@ if str(_APP_DIR) not in sys.path:
 from async_tasks import TaskRunner
 from config import (
     APP_DIR,
+    MigrationBlocked,
     PROVIDER_PRESETS,
+    backup_library,
     create_desktop_shortcut,
     get_current_version,
     get_data_dir,
+    get_db_path,
     load_config,
     migrate_data_dir,
     save_config,
@@ -45,6 +54,9 @@ from config import (
 from extractor import SelectionContext, classify_selection, count_words
 from llm_service import fetch_available_models
 from storage import VocabStorage
+from learning import LibraryRunner, DOMAINS, PURPOSES, get_relations, add_relation
+from ui_learning import BatchDialog, SceneDialog
+from windows_selection import UPGRADE_HELP, check_available, parse_hotkey
 from ui_theme import (
     CARD_STATUS_LABELS,
     PALETTE,
@@ -54,6 +66,23 @@ from ui_theme import (
     repolish,
 )
 from updater import UpdateInfo, apply_online_update, check_for_updates, restart_application
+
+
+def _needs_full_package() -> bool:
+    return bool(getattr(sys, "frozen", False)) and importlib.util.find_spec("comtypes") is None
+
+
+def _package_notice() -> QLabel:
+    # 旧 EXE 只能更新脚本。这里使用固定的官方地址，绝不将远程更新说明作为可点击的 HTML。
+    label = QLabel(
+        '旧版程序缺少全局划词或写作训练组件。请'
+        '<a href="https://github.com/Zhuohangithub/WTranslator/releases/tag/v1.2.0">'
+        '下载 v1.2.0 完整安装包</a>，退出托盘程序后解压到新目录。原词库可继续使用。'
+    )
+    label.setTextFormat(Qt.TextFormat.RichText)
+    label.setOpenExternalLinks(True)
+    label.setWordWrap(True)
+    return label
 
 
 def _set_variant(button: QPushButton, variant: str) -> None:
@@ -93,32 +122,15 @@ class VocabCardWidget(QFrame):
 
     reviewed = Signal(int)
     deleted = Signal(int)
-
-    STYLE_MAP = {
-        "blue": {
-            "accent": PALETTE["blue_accent"],
-            "tag_bg": PALETTE["blue_tag_bg"],
-            "tag_fg": PALETTE["blue_accent"],
-            "status_text": f"● {CARD_STATUS_LABELS['blue']}",
-        },
-        "red": {
-            "accent": PALETTE["red_accent"],
-            "tag_bg": PALETTE["red_tag_bg"],
-            "tag_fg": PALETTE["red_accent"],
-            "status_text": f"● {CARD_STATUS_LABELS['red']}",
-        },
-        "yellow": {
-            "accent": PALETTE["yellow_accent"],
-            "tag_bg": PALETTE["yellow_tag_bg"],
-            "tag_fg": PALETTE["yellow_accent"],
-            "status_text": f"● {CARD_STATUS_LABELS['yellow']}",
-        },
-    }
+    resized = Signal()
+    edit_scene = Signal(int)
+    related_added = Signal()
 
     def __init__(
-        self, data: Dict[str, Any], parent: Optional[QWidget] = None
+        self, data: Dict[str, Any], parent: Optional[QWidget] = None, *, storage=None
     ) -> None:
         super().__init__(parent)
+        self.storage = storage
         self.data = data
         self.vocab_id: int = data["id"]
         self._expanded = False
@@ -140,12 +152,14 @@ class VocabCardWidget(QFrame):
         self.term_lbl = QLabel()
         self.term_lbl.setObjectName("CardTerm")
         self.term_lbl.setWordWrap(True)
+        self.term_lbl.setTextFormat(Qt.TextFormat.PlainText)
         self.term_lbl.setMinimumWidth(0)
         header.addWidget(self.term_lbl)
 
         self.phonetic_lbl = QLabel()
         self.phonetic_lbl.setObjectName("CardPhonetic")
         self.phonetic_lbl.setMinimumWidth(0)
+        self.phonetic_lbl.setTextFormat(Qt.TextFormat.PlainText)
         header.addWidget(self.phonetic_lbl)
 
         self.type_lbl = QLabel()
@@ -181,6 +195,12 @@ class VocabCardWidget(QFrame):
         self.meanings_lbl.setTextFormat(Qt.TextFormat.RichText)
         self.main_layout.addWidget(self.meanings_lbl)
 
+        self.scenes_lbl = QLabel()
+        self.scenes_lbl.setObjectName("Subtle")
+        self.scenes_lbl.setWordWrap(True)
+        self.scenes_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self.main_layout.addWidget(self.scenes_lbl)
+
         # 3. 底部栏：复习统计 + 展开历史句子
         footer = QHBoxLayout()
         footer.setSpacing(8)
@@ -190,9 +210,15 @@ class VocabCardWidget(QFrame):
 
         footer.addStretch(1)
 
-        self.click_hint_lbl = QLabel("点击卡片空白处打卡")
-        self.click_hint_lbl.setObjectName("CardHint")
-        footer.addWidget(self.click_hint_lbl)
+        self.setToolTip("点击卡片空白处打卡")
+        self.scene_btn = QPushButton("编辑场景")
+        self.scene_btn.setProperty("variant", "ghost")
+        self.scene_btn.clicked.connect(lambda: self.edit_scene.emit(self.vocab_id))
+        footer.addWidget(self.scene_btn)
+        self.related_btn = QPushButton("关联词汇")
+        self.related_btn.setProperty("variant", "ghost")
+        self.related_btn.clicked.connect(self._toggle_related)
+        footer.addWidget(self.related_btn)
 
         self.expand_btn = QPushButton()
         self.expand_btn.setObjectName("CardAction")
@@ -211,6 +237,11 @@ class VocabCardWidget(QFrame):
         self.sentences_layout.setSpacing(6)
         self.sentences_frame.hide()
         self.main_layout.addWidget(self.sentences_frame)
+        self.related_frame = QFrame()
+        self.related_frame.setObjectName("SentenceFrame")
+        self.related_layout = QVBoxLayout(self.related_frame)
+        self.related_frame.hide()
+        self.main_layout.addWidget(self.related_frame)
 
         self.refresh_ui(data)
 
@@ -218,9 +249,14 @@ class VocabCardWidget(QFrame):
     # 渲染
     # ------------------------------------------------------------------
     def refresh_ui(self, data: Dict[str, Any]) -> None:
+        if self.vocab_id != data["id"]:
+            self.reset_details()
+            self._just_clicked_review = False
+        self.vocab_id = data["id"]
         self.data = data
+        if not self.related_frame.isHidden():
+            self._render_related()
         color_key = data.get("box_color", "blue")
-        theme = self.STYLE_MAP.get(color_key, self.STYLE_MAP["blue"])
 
         self.setProperty("cardColor", color_key)
         repolish(self)
@@ -255,6 +291,8 @@ class VocabCardWidget(QFrame):
                 )
             else:
                 meaning_lines.append(f"<span>{meaning}</span>")
+        scenes = ["  ·  ".join(filter(None, pair)) for pair in data.get("scenes", [])]
+        self.scenes_lbl.setText("     /     ".join(scenes) or "待分类")
         self.meanings_lbl.setText(
             "<br/>".join(meaning_lines) if meaning_lines else "（暂无释义）"
         )
@@ -278,8 +316,7 @@ class VocabCardWidget(QFrame):
         self._just_clicked_review = False
 
         # 历史例句：收起态绝不创建 QLabel；展开态数据变化时重建。
-        sents = data.get("sentences") or []
-        sent_cnt = len(sents)
+        sent_cnt = data.get("sentence_count", len(data.get("sentences") or []))
         if sent_cnt > 0:
             self.expand_btn.show()
         else:
@@ -296,6 +333,73 @@ class VocabCardWidget(QFrame):
 
         self._update_expand_text()
 
+    def reset_details(self):
+        self._expanded = False
+        self.sentences_frame.hide()
+        self._clear_sentences()
+        self._clear_related()
+        self._update_expand_text()
+
+    def _clear_related(self):
+        self.related_frame.hide()
+        self.related_btn.setText("关联词汇")
+        while self.related_layout.count():
+            widget = self.related_layout.takeAt(0).widget()
+            if widget:
+                widget.deleteLater()
+
+    def _toggle_related(self):
+        if self.related_frame.isHidden():
+            self._render_related()
+        else:
+            self._clear_related()
+        self.resized.emit()
+
+    def _render_related(self):
+        self._clear_related()
+        self.related_btn.setText("收起关联")
+        rows = get_relations(self.storage, self.vocab_id) if self.storage else []
+        if not rows:
+            note = QLabel("暂无关联词。新词将自动整理，旧词可用「批量智能整理」补齐。")
+            note.setWordWrap(True)
+            self.related_layout.addWidget(note)
+        group = None
+        for item in rows:
+            key = item["sense"], item["kind"], item["pos"]
+            if key != group:
+                header = QLabel("  ·  ".join(key))
+                header.setTextFormat(Qt.TextFormat.PlainText)
+                header.setObjectName("SectionTitle")
+                self.related_layout.addWidget(header)
+                group = key
+            row = QWidget()
+            line = QHBoxLayout(row)
+            line.setContentsMargins(0, 1, 0, 3)
+            info = QLabel()
+            info.setTextFormat(Qt.TextFormat.PlainText)
+            info.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            info.setWordWrap(True)
+            info.setText("\n".join(filter(None, [
+                item["term"] + "    " + item["meaning"], item["collocation"], item["contrast"]
+            ])))
+            line.addWidget(info, 1)
+            active = item.get("card_state") not in (None, "deleted")
+            add = QPushButton("已收录" if active else "加入复习")
+            add.setEnabled(not active)
+            add.clicked.connect(lambda _, entry=item, btn=add: self._add_relation(entry, btn))
+            line.addWidget(add)
+            self.related_layout.addWidget(row)
+        self.related_frame.show()
+
+    def _add_relation(self, item, button):
+        try:
+            add_relation(self.storage, item)
+            button.setText("已收录")
+            button.setEnabled(False)
+            self.related_added.emit()
+        except Exception as exc:
+            QMessageBox.warning(self, "无法收录", format_user_error(exc))
+
     def _clear_sentences(self) -> None:
         while self.sentences_layout.count():
             item = self.sentences_layout.takeAt(0)
@@ -308,7 +412,7 @@ class VocabCardWidget(QFrame):
         if self._sentences_rendered and not force:
             return
         self._clear_sentences()
-        sents = self.data.get("sentences") or []
+        sents = (self.storage.examples(self.vocab_id) if self.storage else self.data.get("sentences")) or []
         for idx, sentence in enumerate(sents, 1):
             highlighted = _highlight_term_html(
                 sentence.get("sentence", ""), self.data.get("term", "")
@@ -324,6 +428,9 @@ class VocabCardWidget(QFrame):
                 Qt.TextInteractionFlag.TextSelectableByMouse
             )
             html_parts = [f"<div><b>[{idx}]</b> {highlighted}</div>"]
+            if sentence.get("domain"):
+                scene = " · ".join(filter(None, [sentence["domain"], sentence.get("purpose")]))
+                html_parts.append(f"<div>{html.escape(scene)}</div>")
             if usage:
                 html_parts.append(
                     f"<div style='color:{PALETTE['primary']}; margin-top:3px;'>"
@@ -339,7 +446,7 @@ class VocabCardWidget(QFrame):
         self._sentences_rendered = True
 
     def _update_expand_text(self) -> None:
-        sent_cnt = len(self.data.get("sentences") or [])
+        sent_cnt = self.data.get("sentence_count", len(self.data.get("sentences") or []))
         if sent_cnt > 0:
             self.expand_btn.setText(
                 f"收起句子 ({sent_cnt})" if self._expanded else f"展开句子 ({sent_cnt})"
@@ -355,6 +462,7 @@ class VocabCardWidget(QFrame):
             # 收起后释放例句控件，保证长列表始终维持低控件数量。
             self._clear_sentences()
         self._update_expand_text()
+        self.resized.emit()
 
     def _on_delete_clicked(self) -> None:
         self.deleted.emit(self.vocab_id)
@@ -379,7 +487,7 @@ class SettingsDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("WTranslator 设置")
-        self.setMinimumWidth(560)
+        self.setMinimumWidth(660)
         self.setStyleSheet(build_dialog_stylesheet())
         self._focus_api_key = focus_api_key
         self._before_migrate = before_migrate
@@ -392,7 +500,7 @@ class SettingsDialog(QDialog):
         layout.setContentsMargins(18, 16, 18, 14)
         layout.setSpacing(10)
 
-        intro = QLabel("模型服务、取词范围与数据目录设置会立即生效。")
+        intro = QLabel("保存后生效。翻译和新词整理会向所选模型发送词条和必要例句，并使用 API 额度。")
         intro.setObjectName("Subtle")
         intro.setWordWrap(True)
         layout.addWidget(intro)
@@ -460,10 +568,16 @@ class SettingsDialog(QDialog):
         form.addRow("句子词数上限：", self.limit_spin)
 
         self.global_chk = QCheckBox(
-            "开启全局划词模式（除 Word 外，在浏览器/阅读器中也弹出 T 图标）"
+            "开启全局划词，选中文字后显示 T / C"
         )
         self.global_chk.setChecked(bool(cfg.get("global_mode", False)))
         form.addRow("取词范围：", self.global_chk)
+        self.hotkey_edit = QKeySequenceEdit(QKeySequence(cfg.get("selection_hotkey", "Ctrl+Alt+T")))
+        self.hotkey_edit.setMaximumSequenceLength(1)
+        self.hotkey_edit.setEnabled(self.global_chk.isChecked())
+        self.global_chk.toggled.connect(self.hotkey_edit.setEnabled)
+        self.hotkey_edit.setToolTip("选区未弹出 T / C 时使用，仅在全局划词开启时生效。")
+        form.addRow("取词快捷键：", self.hotkey_edit)
 
         self.repo_edit = QLineEdit(
             cfg.get("github_repo", "Zhuohangithub/WTranslator")
@@ -498,7 +612,13 @@ class SettingsDialog(QDialog):
         _set_variant(shortcut_btn, "default")
         shortcut_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         shortcut_btn.clicked.connect(self._on_create_shortcut)
-        form.addRow("桌面快捷方式：", shortcut_btn)
+        action_row = QHBoxLayout()
+        action_row.addWidget(shortcut_btn)
+        backup = QPushButton("备份当前词库与训练")
+        backup.setToolTip("保存为新的 SQLite 文件，含词库、训练记录和缩略图，不含 API Key。")
+        backup.clicked.connect(self._on_backup)
+        action_row.addWidget(backup)
+        form.addRow("本地工具：", action_row)
 
         layout.addLayout(form)
 
@@ -559,6 +679,30 @@ class SettingsDialog(QDialog):
             os.startfile(str(target))
         except Exception as exc:
             QMessageBox.warning(self, "无法打开目录", format_user_error(exc))
+
+    def _on_backup(self) -> None:
+        parent = self.parent()
+        if isinstance(parent, ReviewMainWindow):
+            if parent._training is not None and not parent._training.flush_draft():
+                QMessageBox.warning(self, "无法备份", "当前草稿保存失败，请检查数据目录。")
+                return
+            source = parent.storage.db_path
+        else:
+            source = get_db_path()
+        name = datetime.now().strftime("wtranslator-backup-%Y%m%d-%H%M%S.db")
+        dest, _ = QFileDialog.getSaveFileName(
+            self, "备份当前词库与训练", str(source.with_name(name)), "SQLite 数据库 (*.db)"
+        )
+        if not dest:
+            return
+        try:
+            backup_library(source, Path(dest))
+        except FileExistsError:
+            QMessageBox.warning(self, "文件已存在", "请选择新的文件名，已有备份会保留。")
+        except Exception as exc:
+            QMessageBox.warning(self, "备份失败", format_user_error(exc))
+        else:
+            QMessageBox.information(self, "备份完成", "已保存词库和训练记录。模型配置需单独保管。")
 
     def _on_create_shortcut(self) -> None:
         ok, info = create_desktop_shortcut()
@@ -637,6 +781,20 @@ class SettingsDialog(QDialog):
         cfg["model"] = self.model_combo.currentText().strip()
         cfg["sentence_word_limit"] = self.limit_spin.value()
         cfg["global_mode"] = self.global_chk.isChecked()
+        hotkey = self.hotkey_edit.keySequence().toString(QKeySequence.SequenceFormat.PortableText)
+        if not hotkey:
+            hotkey = "Ctrl+Alt+T"
+        try:
+            parse_hotkey(hotkey)
+            current = load_config()
+            if cfg["global_mode"] and (
+                not current.get("global_mode") or current.get("selection_hotkey") != hotkey
+            ):
+                check_available(hotkey)
+        except ValueError as exc:
+            QMessageBox.warning(self, "无法保存快捷键", str(exc))
+            return
+        cfg["selection_hotkey"] = hotkey
         cfg["github_repo"] = (
             self.repo_edit.text().strip() or "Zhuohangithub/WTranslator"
         )
@@ -649,6 +807,9 @@ class SettingsDialog(QDialog):
                 )
             else:
                 save_config(cfg)
+        except MigrationBlocked as exc:
+            QMessageBox.warning(self, "暂时无法切换数据目录", str(exc))
+            return
         except Exception as exc:
             QMessageBox.warning(self, "无法保存设置", format_user_error(exc))
             return
@@ -684,6 +845,9 @@ class UpdateDialog(QDialog):
             "正在连接 GitHub 检查最新版本..."
         )
         layout.addWidget(self.status_lbl)
+
+        if _needs_full_package():
+            layout.addWidget(_package_notice())
 
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
@@ -738,6 +902,11 @@ class UpdateDialog(QDialog):
                 f"<b>更新说明：</b><br/>"
                 f"{html.escape(info.changelog or '包含功能优化与问题修复。')}"
             )
+        elif _needs_full_package():
+            self.status_lbl.setText(
+                f"脚本已更新至 v{html.escape(info.local_version)}。"
+                "再次同步脚本无法补齐旧版 EXE 缺少的组件。"
+            )
         else:
             self.status_lbl.setText(
                 f"<b>当前已是最新版本 (v{html.escape(info.local_version)})</b><br/><br/>"
@@ -789,7 +958,7 @@ class ManualTestDialog(QDialog):
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("模拟划词翻译测试")
+        self.setWindowTitle("手动取词 · 模拟划词")
         self.setMinimumWidth(500)
         self.setStyleSheet(build_dialog_stylesheet())
         self.on_trigger_context = on_trigger_context
@@ -801,28 +970,24 @@ class ManualTestDialog(QDialog):
         form = QFormLayout()
         form.setSpacing(9)
 
-        self.sel_edit = QLineEdit("ephemeral")
-        self.sel_edit.setPlaceholderText("输入模拟划选的单词、短语或长句")
-        form.addRow("模拟划选文本：", self.sel_edit)
+        self.sel_edit = QLineEdit()
+        self.sel_edit.setPlaceholderText("粘贴单词、短语或句子")
+        form.addRow("选中文本", self.sel_edit)
 
-        self.sent_edit = QLineEdit(
-            "Fame in the internet age is often ephemeral, fading away within a few days."
-        )
-        self.sent_edit.setPlaceholderText(
-            "输入该词所在的完整英文句子（可留空或输入超上限长句测试拦截）"
-        )
-        form.addRow("隐形捕获原句：", self.sent_edit)
+        self.sent_edit = QLineEdit()
+        self.sent_edit.setPlaceholderText("可选，粘贴所在的完整英文句子")
+        form.addRow("上下文", self.sent_edit)
 
         layout.addLayout(form)
 
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
-        run_btn = QPushButton("立即触发 T 图标翻译弹窗")
+        run_btn = QPushButton("T · 翻译")
         _set_variant(run_btn, "primary")
         run_btn.clicked.connect(lambda: self._on_run("translate"))
         btn_row.addWidget(run_btn)
 
-        corr_btn = QPushButton("触发纠错模式弹窗")
+        corr_btn = QPushButton("C · 纠错")
         _set_variant(corr_btn, "default")
         corr_btn.clicked.connect(lambda: self._on_run("correction"))
         btn_row.addWidget(corr_btn)
@@ -868,8 +1033,9 @@ class ReviewMainWindow(QMainWindow):
         "blue": {"accent": PALETTE["blue_accent"]},
     }
 
-    FIRST_BATCH_SIZE = 35
-    APPEND_BATCH_SIZE = 30
+    MAX_WIDGETS = 40
+    ESTIMATE = 163
+    GAP = 10
 
     def __init__(
         self,
@@ -887,37 +1053,51 @@ class ReviewMainWindow(QMainWindow):
         self._card_widgets: Dict[int, VocabCardWidget] = {}
         self._widget_pool: Dict[int, VocabCardWidget] = {}
         self._cards_db_path: Optional[Path] = None
-        self._pending_ids: List[int] = []
-        self._render_token = 0
+        self._filtered = []
+        self._heights = {}
+        self._offsets = [0]
+        self._canvas_width = 0
+        self._dirty = False
+        self._in_tray = False
+        self._laying_out = False
+        self._training = None
+        self._training_resume = None
+        self.before_switch = None
+        self.library = LibraryRunner(storage, self)
+        self.library.changed.connect(self._refresh_one)
+        self.library.progress.connect(self._analysis_progress)
+        self._layout_timer = QTimer(self)
+        self._layout_timer.setSingleShot(True)
+        self._layout_timer.timeout.connect(self._layout_window)
 
         self.setWindowTitle(
-            f"WTranslator v{get_current_version()} - 英语词句复习卡片库"
+            f"WTranslator v{get_current_version()} · 词句复习与学术写作"
         )
-        self.resize(1180, 780)
-        self.setMinimumSize(880, 560)
+        area = self.screen().availableGeometry()
+        self.setMinimumSize(780, 500)
+        self.resize(min(1180, area.width() - 36), min(780, area.height() - 60))
         self.setStyleSheet(build_main_stylesheet())
 
         central = QWidget()
         self.setCentralWidget(central)
-        root_layout = QVBoxLayout(central)
-        root_layout.setContentsMargins(18, 14, 18, 12)
-        root_layout.setSpacing(9)
-
-        # ---- 顶栏：标题 + 等宽统计 + 安静的操作按钮 ----
+        outer = QVBoxLayout(central)
+        outer.setContentsMargins(18, 12, 18, 10)
+        outer.setSpacing(9)
         top_bar = QHBoxLayout()
         top_bar.setSpacing(8)
-
-        title_col = QVBoxLayout()
-        title_col.setSpacing(0)
-        self.title_lbl = QLabel("词句复习库")
-        self.title_lbl.setObjectName("AppTitle")
-        title_col.addWidget(self.title_lbl)
-
+        self.review_nav = QPushButton("词句复习库")
+        self.training_nav = QPushButton("学术写作训练")
+        for btn in (self.review_nav, self.training_nav):
+            btn.setObjectName("PageTab")
+            btn.setCheckable(True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            top_bar.addWidget(btn)
+        self.review_nav.setChecked(True)
+        self.review_nav.clicked.connect(self.show_review)
+        self.training_nav.clicked.connect(self.show_training)
+        top_bar.addStretch(1)
         self.stats_lbl = QLabel("共 0 词 · 待复习 0")
         self.stats_lbl.setObjectName("TopStats")
-        title_col.addWidget(self.stats_lbl)
-        top_bar.addLayout(title_col)
-        top_bar.addStretch(1)
 
         if self.on_manual_test:
             test_btn = QPushButton("模拟划词")
@@ -938,7 +1118,28 @@ class ReviewMainWindow(QMainWindow):
         settings_btn.clicked.connect(self.open_settings)
         top_bar.addWidget(settings_btn)
 
-        root_layout.addLayout(top_bar)
+        outer.addLayout(top_bar)
+        self.notice = QLabel()
+        self.notice.setTextFormat(Qt.TextFormat.PlainText)
+        self.notice.setObjectName("ErrorText")
+        self.notice.setWordWrap(True)
+        self.notice.hide()
+        outer.addWidget(self.notice)
+        self._notice_timer = QTimer(self)
+        self._notice_timer.setSingleShot(True)
+        self._notice_timer.timeout.connect(self.notice.hide)
+        self.package_notice = _package_notice()
+        outer.addWidget(self.package_notice)
+        self.package_notice.setVisible(_needs_full_package())
+        if not getattr(sys, "frozen", False) and importlib.util.find_spec("comtypes") is None:
+            self.selection_notice(UPGRADE_HELP)
+        self.pages = QStackedWidget()
+        outer.addWidget(self.pages, 1)
+        self.review_page = QWidget()
+        self.pages.addWidget(self.review_page)
+        root_layout = QVBoxLayout(self.review_page)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(8)
 
         # ---- 画布唯一分段过滤与防抖搜索条 ----
         control_bar = QFrame()
@@ -994,9 +1195,27 @@ class ReviewMainWindow(QMainWindow):
 
         root_layout.addWidget(control_bar)
 
+        scenes = QHBoxLayout()
+        scenes.setSpacing(8)
+        self.domain_combo, self.purpose_combo = QComboBox(), QComboBox()
+        self.domain_combo.addItems(["全部领域", "待分类", *DOMAINS])
+        self.purpose_combo.addItems(["全部表达功能", *PURPOSES])
+        for combo in (self.domain_combo, self.purpose_combo):
+            combo.currentIndexChanged.connect(self._scene_filter_changed)
+            scenes.addWidget(combo)
+        scenes.addWidget(self.stats_lbl)
+        scenes.addStretch()
+        self.analysis_lbl = QLabel()
+        self.analysis_lbl.setObjectName("Subtle")
+        scenes.addWidget(self.analysis_lbl)
+        organize = QPushButton("批量智能整理")
+        organize.clicked.connect(self.open_batch)
+        scenes.addWidget(organize)
+        root_layout.addLayout(scenes)
+
         # ---- 卡片滚动区 ----
         self.scroll = QScrollArea()
-        self.scroll.setWidgetResizable(True)
+        self.scroll.setWidgetResizable(False)
         self.scroll.setHorizontalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         )
@@ -1004,10 +1223,6 @@ class ReviewMainWindow(QMainWindow):
 
         self.cards_container = QWidget()
         self.cards_container.setObjectName("CardsCanvas")
-        self.cards_layout = QVBoxLayout(self.cards_container)
-        self.cards_layout.setContentsMargins(2, 2, 8, 2)
-        self.cards_layout.setSpacing(10)
-
         self._empty_lbl = QLabel(
             "当前列表暂无卡片。\n"
             "在 Word 中划选生词或短语并点击『T』图标，"
@@ -1016,15 +1231,16 @@ class ReviewMainWindow(QMainWindow):
         self._empty_lbl.setObjectName("EmptyState")
         self._empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._empty_lbl.setWordWrap(True)
-        self.cards_layout.addWidget(self._empty_lbl)
-        self.cards_layout.addStretch(1)
+        self._empty_lbl.setParent(self.cards_container)
 
         self.scroll.setWidget(self.cards_container)
+        self.scroll.viewport().installEventFilter(self)
+        self.scroll.verticalScrollBar().valueChanged.connect(self._schedule_layout)
         root_layout.addWidget(self.scroll, 1)
 
         # ---- 页底单行按需折叠说明 ----
         footer = QHBoxLayout()
-        self.info_toggle = QPushButton("操作说明 ▾")
+        self.info_toggle = QPushButton("操作说明")
         _set_variant(self.info_toggle, "ghost")
         self.info_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         self.info_toggle.clicked.connect(self._toggle_info)
@@ -1033,10 +1249,10 @@ class ReviewMainWindow(QMainWindow):
         root_layout.addLayout(footer)
 
         self.info_panel = QLabel(
-            "在 Word 中划词后，点击左侧半透明 <b>T</b> 图标查词并自动收录；"
-            "点击右侧 <b>C</b> 框可识别所在句子、判断用词是否合适并给出可替代词（不存单词本）。"
-            "点击卡片空白处代表已复习一次；超过 7 天未复习会显示暗砖红状态；"
-            "移出列表后若再次划到该词，会以“又回来啦”状态重新回归。"
+            "选中文字后点 <b>T</b> 翻译并收录符合条件的词条，点 <b>C</b> 纠错并查看替代表达。"
+            "可在设置中开启全局划词和调整取词快捷键。<br>"
+            "点击卡片空白处打卡。超过 7 天未复习会标红。移出列表后再次收录会显示“又回来啦”。"
+            "领域与表达功能按同一条例句组合筛选。"
         )
         self.info_panel.setObjectName("InfoPanel")
         self.info_panel.setWordWrap(True)
@@ -1055,6 +1271,42 @@ class ReviewMainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # 搜索与筛选
     # ------------------------------------------------------------------
+    def selection_notice(self, message):
+        self._notice_timer.stop()
+        self.notice.setText(message)
+        self.notice.setVisible(bool(message))
+        if message and message != UPGRADE_HELP:
+            self._notice_timer.start(15000)
+
+    def _analysis_progress(self):
+        self.analysis_lbl.setToolTip(self.library.message)
+        if self.library.blocked:
+            self.analysis_lbl.setText("整理已暂停，请查看批量任务")
+        elif self.library.message:
+            self.analysis_lbl.setText(self.library.message)
+        elif self.library.current:
+            self.analysis_lbl.setText("正在整理词汇…")
+        else:
+            self.analysis_lbl.clear()
+
+    def open_batch(self):
+        dialog = BatchDialog(self.library, self)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def _edit_scene(self, vid):
+        dialog = SceneDialog(self.storage, self._card_index[vid], self)
+        dialog.exec()
+        dialog.deleteLater()
+        self._refresh_one(vid)
+        self.library.step()
+
+    def _scene_filter_changed(self):
+        if self.domain_combo.currentIndex() == 1:
+            self.purpose_combo.setCurrentIndex(0)
+        self.purpose_combo.setEnabled(self.domain_combo.currentIndex() != 1)
+        self._apply_filter_and_render()
+
     def _on_search_changed(self, text: str) -> None:
         self._pending_search_text = text
         self._search_timer.start()
@@ -1097,28 +1349,57 @@ class ReviewMainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # 渲染管线
     # ------------------------------------------------------------------
-    def reload_cards(self, from_db: bool = True) -> None:
-        """从数据库批量加载一次，或仅按当前内存数据重新过滤渲染。"""
+    def vocab_updated(self):
+        """托盘收录新词时不重新创建整库卡片。"""
+        self.library.step()
+        if self._in_tray or self.pages.currentWidget() != self.review_page:
+            self._dirty = True
+            return
+        self.reload_cards(keep_position=True)
+
+    def _release_cards(self):
+        self._layout_timer.stop()
+        for widget in self._widget_pool.values():
+            widget.hide()
+            widget.deleteLater()
+        self._widget_pool.clear()
+        self._card_widgets.clear()
+        self._all_cards.clear()
+        self._card_index.clear()
+        self._filtered = []
+        self._offsets = [0]
+        self._heights.clear()
+        self._dirty = True
+
+    def reload_cards(self, from_db=True, *, keep_position=False):
+        if self._in_tray or self.pages.currentWidget() != self.review_page:
+            self._dirty = True
+            return
         if from_db:
             db_path = self.storage.db_path.resolve()
-            cards = self.storage.list_active_cards()
             if db_path != self._cards_db_path:
-                for widget in self._widget_pool.values():
-                    self.cards_layout.removeWidget(widget)
-                    widget.hide()
-                    widget.deleteLater()
-                self._widget_pool.clear()
-                self._card_widgets.clear()
+                self._release_cards()
                 self._cards_db_path = db_path
-            self._all_cards = cards
+            self._all_cards = self.storage.list_summaries()
+            self._dirty = False
         self._card_index = {card["id"]: card for card in self._all_cards}
         self._update_counts()
-        self._apply_filter_and_render()
+        self._apply_filter_and_render(keep_position=keep_position)
 
     def _matches_current_view(self, card: Dict[str, Any]) -> bool:
         if (
             self._filter_color != "all"
             and card.get("box_color") != self._filter_color
+        ):
+            return False
+        domain = self.domain_combo.currentText() if self.domain_combo.currentIndex() else ""
+        purpose = self.purpose_combo.currentText() if self.purpose_combo.currentIndex() else ""
+        scenes = card.get("scenes", [])
+        if domain == "待分类":
+            if scenes:
+                return False
+        elif (domain or purpose) and not any(
+            (not domain or domain == d) and (not purpose or purpose == p) for d, p in scenes
         ):
             return False
         if self._search_query:
@@ -1142,160 +1423,244 @@ class ReviewMainWindow(QMainWindow):
                     parts.append(meaning)
         return " ".join(part for part in parts if part).lower()
 
-    def _apply_filter_and_render(self) -> None:
-        self._render_token += 1
-        token = self._render_token
-        self._pending_ids = []
-
-        filtered = [
-            card for card in self._all_cards if self._matches_current_view(card)
-        ]
-
-        # 只移除已挂载的卡片控件并隐藏，保留实例池供后续筛选复用。
-        while self.cards_layout.count() > 2:
-            item = self.cards_layout.takeAt(1)
-            widget = item.widget()
-            if widget is not None:
-                widget.hide()
-        self._card_widgets.clear()
-
-        if not filtered:
-            if self._all_cards:
-                self._empty_lbl.setText(
-                    "没有匹配的卡片。\n试试清除搜索词，或切换到其他筛选视角。"
-                )
-            else:
-                self._empty_lbl.setText(
-                    "当前列表暂无卡片。\n"
-                    "在 Word 中划选生词或短语并点击『T』图标，"
-                    "或点击右上角『模拟划词』开始。"
-                )
-            self._empty_lbl.show()
+    def _apply_filter_and_render(self, *, keep_position=False):
+        if self._in_tray or self.pages.currentWidget() != self.review_page:
+            self._dirty = True
             return
+        self._filtered = [card for card in self._all_cards if self._matches_current_view(card)]
+        if not keep_position:
+            self.scroll.verticalScrollBar().setValue(0)
+        if not self._filtered:
+            self._empty_lbl.setText(
+                "没有匹配的卡片。\n试试清除搜索词或切换筛选条件。"
+                if self._all_cards else
+                "当前列表暂无卡片。\n划选生词或短语并点击 T，或点击右上角「模拟划词」。"
+            )
+        self._empty_lbl.setVisible(not self._filtered)
+        self._rebuild_offsets()
+        self._layout_window()
 
-        self._empty_lbl.hide()
-        first_batch = filtered[: self.FIRST_BATCH_SIZE]
-        self._pending_ids = [card["id"] for card in filtered[self.FIRST_BATCH_SIZE :]]
-        self._mount_cards(first_batch)
-        if self._pending_ids:
-            QTimer.singleShot(0, lambda: self._append_batch(token))
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.Resize and obj is self.scroll.viewport():
+            self._schedule_layout()
+        return super().eventFilter(obj, event)
 
-    def _mount_cards(self, cards: List[Dict[str, Any]]) -> None:
-        for card in cards:
-            vocab_id = card["id"]
-            widget = self._widget_pool.get(vocab_id)
-            if widget is None:
-                widget = VocabCardWidget(card, self.cards_container)
+    def _schedule_layout(self, *_):
+        if not self._in_tray and not self._layout_timer.isActive():
+            self._layout_timer.start(0)
+
+    def _rebuild_offsets(self):
+        # 缓存实测高度，未进入视口的行只占一个估计高度。
+        offsets = [0]
+        for card in self._filtered:
+            offsets.append(offsets[-1] + self._heights.get(card["id"], self.ESTIMATE) + self.GAP)
+        self._offsets = offsets
+
+    def _acquire(self, card, wanted):
+        vid = card["id"]
+        widget = self._widget_pool.get(vid)
+        if widget is None:
+            spare = next((k for k in self._widget_pool if k not in wanted), None)
+            if spare is not None:
+                widget = self._widget_pool.pop(spare)
+            else:
+                widget = VocabCardWidget(card, self.cards_container, storage=self.storage)
                 widget.reviewed.connect(self._on_card_reviewed)
                 widget.deleted.connect(self._on_card_deleted)
-                self._widget_pool[vocab_id] = widget
-            elif widget.data is not card:
-                widget.refresh_ui(card)
-            # 插在拉伸项之前，保持“空状态 / 卡片 / 弹簧”的布局结构。
-            self.cards_layout.insertWidget(self.cards_layout.count() - 1, widget)
-            widget.show()
-            self._card_widgets[vocab_id] = widget
+                widget.resized.connect(self._schedule_layout)
+                widget.edit_scene.connect(self._edit_scene)
+                widget.related_added.connect(self.vocab_updated, Qt.ConnectionType.QueuedConnection)
+            self._widget_pool[vid] = widget
+        if widget.data is not card:
+            widget.refresh_ui(card)
+        return widget
 
-    def _append_batch(self, token: int) -> None:
-        if token != self._render_token or not self._pending_ids:
+    def _layout_window(self):
+        if self._laying_out or self._in_tray or self.pages.currentWidget() != self.review_page:
             return
-        batch_ids = self._pending_ids[: self.APPEND_BATCH_SIZE]
-        del self._pending_ids[: self.APPEND_BATCH_SIZE]
-        batch = [
-            self._card_index[card_id]
-            for card_id in batch_ids
-            if card_id in self._card_index
-        ]
-        self._mount_cards(batch)
-        if self._pending_ids:
-            QTimer.singleShot(0, lambda: self._append_batch(token))
+        self._laying_out = True
+        try:
+            view = self.scroll.viewport()
+            width, height = max(1, view.width()), max(1, view.height())
+            if self._canvas_width != width:
+                self._canvas_width = width
+                self._heights.clear()
+                self._rebuild_offsets()
+            bar = self.scroll.verticalScrollBar()
+            y = min(bar.value(), max(0, self._offsets[-1] - height))
+            anchor = max(0, bisect_right(self._offsets, y) - 1)
+            start = max(0, anchor - 3)
+            end = min(start + self.MAX_WIDGETS, bisect_right(self._offsets, y + height) + 4)
+            shown = self._filtered[start:end]
+            wanted = {card["id"] for card in shown}
+            changed = False
+            for vid, widget in self._card_widgets.items():
+                if vid not in wanted:
+                    widget.hide()
+                    if widget._expanded or not widget.related_frame.isHidden():
+                        self._heights.pop(vid, None)
+                        changed = True
+                    widget.reset_details()
+            self._card_widgets.clear()
+            card_width = max(1, width - 10)
+            for card in shown:
+                widget = self._acquire(card, wanted)
+                self._card_widgets[card["id"]] = widget
+                widget.show()
+                widget.ensurePolished()
+                h = max(widget.minimumSizeHint().height(), widget.heightForWidth(card_width))
+                if h < 1:
+                    h = widget.sizeHint().height()
+                if self._heights.get(card["id"]) != h:
+                    self._heights[card["id"]] = h
+                    changed = True
+            if changed:
+                top = self._offsets[anchor]
+                self._rebuild_offsets()
+                y += self._offsets[anchor] - top
+            self.cards_container.resize(width, max(height, self._offsets[-1]))
+            self._empty_lbl.setGeometry(0, 0, width, height)
+            for i, card in enumerate(shown, start):
+                self._card_widgets[card["id"]].setGeometry(
+                    2, self._offsets[i] + 2, card_width, self._heights[card["id"]]
+                )
+            if changed:
+                bar.setValue(y)
+                self._schedule_layout()
+        finally:
+            self._laying_out = False
 
-    # ------------------------------------------------------------------
-    # 局部增量操作
-    # ------------------------------------------------------------------
-    def _on_card_reviewed(self, vocab_id: int) -> None:
-        updated = self.storage.mark_reviewed(vocab_id)
-        if not updated:
+    def _refresh_one(self, vid):
+        if self._in_tray or self.pages.currentWidget() != self.review_page:
+            self._dirty = True
             return
-
-        replaced = False
-        for index, card in enumerate(self._all_cards):
-            if card["id"] == vocab_id:
-                self._all_cards[index] = updated
-                replaced = True
+        entries = self.storage.list_summaries(vid)
+        if not entries or vid not in self._card_index:
+            return
+        item = entries[0]
+        self._card_index[vid] = item
+        for i, card in enumerate(self._all_cards):
+            if card["id"] == vid:
+                self._all_cards[i] = item
                 break
-        if not replaced:
-            self._all_cards.append(updated)
-        self._card_index[vocab_id] = updated
-
-        widget = self._widget_pool.get(vocab_id)
-        if widget is not None and widget.data is not updated:
-            widget.refresh_ui(updated)
         self._update_counts()
+        self._apply_filter_and_render(keep_position=True)
 
-    def _on_card_deleted(self, vocab_id: int) -> None:
+    def _on_card_reviewed(self, vocab_id):
+        if self.storage.mark_reviewed(vocab_id, include_sentences=False):
+            self._refresh_one(vocab_id)
+
+    def _on_card_deleted(self, vocab_id):
         self.storage.soft_delete_card(vocab_id)
-        self._all_cards = [
-            card for card in self._all_cards if card["id"] != vocab_id
-        ]
+        self._all_cards = [c for c in self._all_cards if c["id"] != vocab_id]
         self._card_index.pop(vocab_id, None)
-        self._pending_ids = [
-            card_id for card_id in self._pending_ids if card_id != vocab_id
-        ]
-
-        widget = self._card_widgets.pop(vocab_id, None)
-        if widget is None:
-            widget = self._widget_pool.pop(vocab_id, None)
-        else:
-            self._widget_pool.pop(vocab_id, None)
-        if widget is not None:
-            self.cards_layout.removeWidget(widget)
-            widget.hide()
-            widget.deleteLater()
-
+        self._heights.pop(vocab_id, None)
         self._update_counts()
-        if not self._card_widgets and not self._pending_ids:
-            self._empty_lbl.setText(
-                "当前列表暂无卡片。\n"
-                "在 Word 中划选生词或短语并点击『T』图标，"
-                "或点击右上角『模拟划词』开始。"
-                if not self._all_cards
-                else "当前筛选下已没有卡片。"
-            )
-            self._empty_lbl.show()
+        self._apply_filter_and_render(keep_position=True)
 
-    # ------------------------------------------------------------------
-    # 弹窗与说明
-    # ------------------------------------------------------------------
+    def show_review(self):
+        if self._training is not None and not self._training.flush_draft():
+            self.show_training()
+            return
+        self.pages.setCurrentWidget(self.review_page)
+        self.review_nav.setChecked(True)
+        self.training_nav.setChecked(False)
+        if self._dirty:
+            self.reload_cards(keep_position=True)
+        self._schedule_layout()
+
+    def show_training(self):
+        if self._training is None:
+            try:
+                from ui_training import TrainingPage
+            except ImportError:
+                if not getattr(sys, "frozen", False):
+                    raise
+                # v1.1.0 的 PyInstaller 环境不含论文解析依赖 xml.etree。
+                self.package_notice.show()
+                self.selection_notice("写作训练需要完整安装包。当前仍可使用词句复习库。")
+                self.show_review()
+                return
+            self._training = TrainingPage(self.storage, self.vocab_updated,
+                                          self.open_settings, self._training_resume)
+            self.pages.addWidget(self._training)
+        self.pages.setCurrentWidget(self._training)
+        self.review_nav.setChecked(False)
+        self.training_nav.setChecked(True)
+
+    def _release_training(self):
+        if self._training is not None:
+            resume = self._training.suspend()
+            if resume is False:
+                self.show_training()
+                return False
+            self._training_resume = resume
+            self.pages.removeWidget(self._training)
+            self._training.deleteLater()
+            self._training = None
+        return True
+
+    def _before_migrate(self):
+        if self.before_switch:
+            self.before_switch()
+        if not self._release_training():
+            raise MigrationBlocked("请先保存写作草稿，再切换数据目录。")
+        self._training_resume = None
+        self.review_nav.setChecked(True)
+        self.training_nav.setChecked(False)
+        self.library.reset()
+        self.storage.close()
+
     def open_settings_dialog(self, focus_api_key: bool = False) -> None:
         self._flush_search()
         dialog = SettingsDialog(
             self,
             focus_api_key=focus_api_key,
-            before_migrate=self.storage.close,
+            before_migrate=self._before_migrate,
         )
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.reload_cards()
+            self.library.step(resume=True)
+            self.reload_cards(keep_position=True)
+        dialog.deleteLater()
 
     def open_settings(self) -> None:
         self.open_settings_dialog(focus_api_key=False)
 
     def open_update_dialog(self) -> None:
+        if self._training is not None and not self._training.flush_draft():
+            self.show_training()
+            return
         dialog = UpdateDialog(self)
         dialog.exec()
+        dialog.deleteLater()
 
     def _open_manual_test(self) -> None:
         if not self.on_manual_test:
             return
         dialog = ManualTestDialog(self.on_manual_test, self)
         dialog.exec()
+        dialog.deleteLater()
 
     def _toggle_info(self) -> None:
         visible = not self.info_panel.isVisible()
         self.info_panel.setVisible(visible)
-        self.info_toggle.setText("收起说明 ▴" if visible else "操作说明 ▾")
+        self.info_toggle.setText("收起说明" if visible else "操作说明")
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._in_tray = False
+        if self.training_nav.isChecked():
+            self.show_training()
+        elif self._dirty:
+            self.reload_cards()
+        self._schedule_layout()
 
     def closeEvent(self, event) -> None:
+        if not self._release_training():
+            event.ignore()
+            return
         self._search_timer.stop()
-        self._render_token += 1
+        self._search_query = self.search_edit.text().strip().lower()
+        self._in_tray = True
+        self._release_cards()
         super().closeEvent(event)

@@ -22,17 +22,26 @@ DEFAULT_SYNC_FILES: List[str] = [
     "ui_theme.py",
     "async_tasks.py",
     "config.py",
+    "study_schema.py",
     "storage.py",
     "extractor.py",
+    "windows_selection.py",
     "llm_service.py",
+    "learning.py",
     "updater.py",
     "ui_floating.py",
+    "ui_learning.py",
+    "papers.py",
+    "training.py",
+    "training_store.py",
+    "ui_training_dialogs.py",
+    "ui_training.py",
     "ui_review.py",
     "main.py",
     "version.json",
 ]
 
-_UPDATE_HEADERS = {"User-Agent": "WTranslator-Updater/1.1"}
+_UPDATE_HEADERS = {"User-Agent": "WTranslator-Updater/1.2"}
 _SAFE_UPDATE_SUFFIXES = {".py", ".json"}
 
 
@@ -216,6 +225,15 @@ def apply_online_update(
             missing = [f for f in files_to_sync if f not in payload]
             return False, f"部分更新文件下载失败：{', '.join(missing)}"
 
+        # 在任何文件生效前排除 CDN 错误页、残缺文件或跨版本清单。
+        for fname, content in payload.items():
+            if fname.endswith(".py"):
+                compile(content, fname, "exec")
+            elif fname == "version.json":
+                manifest = json.loads(content)
+                if manifest.get("version") != info.remote_version:
+                    return False, "更新源的版本已变化，请重新检查更新。"
+
         # 先全部写入同目录临时文件，再统一原子替换，缩短目标文件处于半写状态的时间。
         pid = os.getpid()
         for fname, content in payload.items():
@@ -225,8 +243,27 @@ def apply_online_update(
             temp_files.append((tmp, target))
             tmp.write_bytes(content)
 
-        for tmp, target in temp_files:
-            os.replace(tmp, target)
+        installed = []
+        try:
+            # 版本信息最后提交。替换失败时按相反顺序恢复本次已经改动的文件。
+            for tmp, target in sorted(temp_files, key=lambda pair: pair[1].name == "version.json"):
+                old_content = target.read_bytes() if target.exists() else None
+                os.replace(tmp, target)
+                installed.append((tmp, target, old_content))
+        except OSError:
+            failed = False
+            for tmp, target, previous in reversed(installed):
+                try:
+                    if previous is None:
+                        target.unlink(missing_ok=True)
+                    else:
+                        tmp.write_bytes(previous)
+                        os.replace(tmp, target)
+                except OSError:
+                    failed = True
+            if failed:
+                return False, "更新中断且有文件未能恢复，请关闭程序后使用完整安装包。"
+            return False, "写入更新失败，已恢复原有版本。请检查目录权限或文件占用。"
         temp_files.clear()
 
         return True, f"已从 GitHub ({repo}) 同步最新版本 (v{info.remote_version})！"

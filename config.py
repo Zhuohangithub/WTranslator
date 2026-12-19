@@ -24,6 +24,8 @@ def get_resource_dir() -> Path:
 
 
 APP_DIR = get_app_dir()
+if getattr(sys, "frozen", False) and str(APP_DIR) not in sys.path:
+    sys.path.insert(0, str(APP_DIR))
 CONFIG_PATH = APP_DIR / "config.json"
 
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -33,6 +35,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "sentence_word_limit": 50,
     "global_mode": False,  # False: 仅在 Microsoft Word 中生效; True: 全局划词生效
     "icon_opacity": 0.78,
+    "selection_hotkey": "Ctrl+Alt+T",
+    "training_vision": "auto",
     "github_repo": "Zhuohangithub/WTranslator",
     "github_branch": "main",
     "data_dir": "",  # 为空代表默认存储在程序安装目录 (APP_DIR)
@@ -74,10 +78,10 @@ def get_current_version() -> str:
         if v_file.exists():
             try:
                 data = json.loads(v_file.read_text(encoding="utf-8"))
-                return str(data.get("version", "1.1.0"))
+                return str(data.get("version", "1.2.0"))
             except Exception:
                 pass
-    return "1.1.0"
+    return "1.2.0"
 
 
 def subscribe_config_changed(
@@ -178,24 +182,36 @@ def get_db_path() -> Path:
 
 def _restore_empty_db(source: Path, target: Path) -> None:
     """在同一事务中确认目标词库为空并复制记录，保留目标库的表结构。"""
+    from study_schema import DATA_TABLES, STUDY_SCHEMA
+
     with closing(sqlite3.connect(target.as_uri() + "?mode=rw", uri=True)) as conn, conn:
         conn.execute("ATTACH DATABASE ? AS previous", (source.as_uri() + "?mode=ro",))
         conn.execute("BEGIN IMMEDIATE")
-        tables = conn.execute(
-            "SELECT COUNT(*) FROM main.sqlite_master "
-            "WHERE type = 'table' AND name IN ('vocab', 'sentences')"
-        ).fetchone()[0]
-        if tables != 2 or conn.execute(
-            "SELECT EXISTS(SELECT 1 FROM main.vocab) "
-            "OR EXISTS(SELECT 1 FROM main.sentences)"
-        ).fetchone()[0]:
+
+        def tables(db):
+            return {r[0] for r in conn.execute(
+                f"SELECT name FROM {db}.sqlite_master WHERE type='table'"
+            )}
+
+        existing, previous = tables("main"), tables("previous")
+        if not {"vocab", "sentences"} <= existing:
             return
-        conn.execute("INSERT INTO main.vocab SELECT * FROM previous.vocab")
-        conn.execute("INSERT INTO main.sentences SELECT * FROM previous.sentences")
+        # 即使只存过写作训练，目标库也不再是空库。
+        for name in DATA_TABLES:
+            if name in existing and conn.execute(f"SELECT 1 FROM main.{name} LIMIT 1").fetchone():
+                return
+        for statement in STUDY_SCHEMA.split(";"):
+            if statement.strip():
+                conn.execute(statement)
+        for name in DATA_TABLES:
+            if name in previous:
+                conn.execute(f"INSERT INTO main.{name} SELECT * FROM previous.{name}")
 
 
-def _copy_vocab_db(source: Path, target: Path) -> None:
+def _copy_vocab_db(source: Path, target: Path, *, migrate: bool = True) -> None:
     if target.exists():
+        if not migrate:
+            raise FileExistsError(target)
         _restore_empty_db(source, target)
         return
 
@@ -212,9 +228,20 @@ def _copy_vocab_db(source: Path, target: Path) -> None:
             else:
                 target.hardlink_to(staged_db)
         except FileExistsError:
+            if not migrate:
+                raise
             _restore_empty_db(source, target)
     finally:
         staged_db.unlink(missing_ok=True)
+
+
+def backup_library(source: Path, target: Path) -> None:
+    """生成包含在用 WAL 记录的一致快照，不覆盖文件，不复制模型配置。"""
+    _copy_vocab_db(source.resolve(), target.resolve(), migrate=False)
+
+
+class MigrationBlocked(RuntimeError):
+    """当前有未保存的数据，目录切换需等待。"""
 
 
 def migrate_data_dir(
@@ -319,16 +346,31 @@ def ensure_app_ico() -> Path:
     return ico_path
 
 
+def windows_com_client():
+    """仅在使用 Word 或快捷方式时加载。共享的 gen_py 缓存可能属于另一账户。"""
+    import importlib
+    import win32com
+
+    try:
+        return importlib.import_module("win32com.client")
+    except PermissionError:
+        cache = (Path(tempfile.gettempdir()) / "WTranslator" / "gen_py"
+                 / f"{sys.version_info.major}.{sys.version_info.minor}")
+        cache.mkdir(parents=True, exist_ok=True)
+        win32com.__gen_path__ = str(cache)
+        win32com.gen_py.__path__ = [str(cache)]
+        return importlib.import_module("win32com.client")
+
+
 def create_desktop_shortcut() -> Tuple[bool, str]:
     """在系统桌面创建带专属 T 字图标的 WTranslator 快捷方式 (.lnk)。"""
     try:
         import ctypes
         import pythoncom
-        import win32com.client
 
         ico_path = ensure_app_ico()
         pythoncom.CoInitialize()
-        shell = win32com.client.Dispatch("WScript.Shell")
+        shell = windows_com_client().Dispatch("WScript.Shell")
         desktop = Path(shell.SpecialFolders("Desktop"))
         lnk_path = desktop / "WTranslator.lnk"
 
@@ -349,7 +391,7 @@ def create_desktop_shortcut() -> Tuple[bool, str]:
             shortcut.Arguments = f'"{APP_DIR / "main.py"}"'
         shortcut.IconLocation = f"{ico_path.resolve()},0"
         shortcut.WorkingDirectory = str(APP_DIR)
-        shortcut.Description = "WTranslator - Word 划词翻译与英语复习助手"
+        shortcut.Description = "WTranslator - 全局划词、复习与学术写作"
         shortcut.save()
 
         # 通知 Windows 资源管理器立即刷新桌面图标缓存

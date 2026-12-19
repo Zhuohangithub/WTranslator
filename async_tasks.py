@@ -69,6 +69,9 @@ class TaskRunner(QObject):
     避免窗口关闭时私有线程池析构等待网络请求而卡住界面。
     """
 
+    # 部分任务（如划词入库）在返回前已完成写入。单独通知刷新，绝不替换新弹窗。
+    superseded = Signal(object)
+
     def __init__(
         self,
         parent: Optional[QObject] = None,
@@ -143,6 +146,8 @@ class TaskRunner(QObject):
 
     def _on_succeeded(self, token: int, value: Any) -> None:
         if token != self._latest_token:
+            if token in self._callbacks:
+                self.superseded.emit(value)
             return
         callbacks = self._callbacks.get(token)
         if not callbacks:

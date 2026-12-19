@@ -1,14 +1,12 @@
 import ctypes
 import re
-import time
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
-import pythoncom
-import win32clipboard
-import win32com.client
 import win32gui
 import win32process
+
+from config import windows_com_client
 
 WORD_REGEX = re.compile(r"[A-Za-z]+(?:['’-][A-Za-z]+)*")
 # 取词热路径预编译：避免每次划词重复解析正则表达式。
@@ -208,21 +206,37 @@ def is_word_foreground() -> bool:
     return False
 
 
+def _active_word():
+    """只读取当前前台的文档，防止多个 Word 实例之间发生串读。"""
+    hwnd = win32gui.GetForegroundWindow()
+    kind = win32gui.GetClassName(hwnd)
+    if kind not in ("OpusApp", "KWPSFrame"):
+        return None
+    app = windows_com_client().GetActiveObject(
+        "KWPS.Application" if kind == "KWPSFrame" else "Word.Application"
+    )
+    # 兼容没有暴露 Hwnd 的早期接口。
+    handle = getattr(app.ActiveWindow, "Hwnd", None)
+    if handle and (int(handle) & 0xffffffff) != (hwnd & 0xffffffff):
+        return None
+    return app
+
+
 def has_word_selection_fast() -> bool:
     """
     在 Word 中快速、隐形地检查当前是否有选中的非空文本（不修改任何 UI 状态）。
     用于决定松开鼠标后是否弹出半透明 'T' 图标。
     """
     try:
-        pythoncom.CoInitialize()
-        app = win32com.client.GetActiveObject("Word.Application")
+        app = _active_word()
+        if app is None:
+            return False
         sel = app.Selection
         if sel is None or sel.Range is None:
             return False
         if sel.Range.Start == sel.Range.End:
             return False
-        txt = clean_text(sel.Range.Text)
-        return len(txt) > 0
+        return True
     except Exception:
         return False
 
@@ -233,8 +247,9 @@ def _extract_from_word_com() -> Optional[Tuple[str, str]]:
     使用 Range.Duplicate 在内存中操作，Word 界面选区绝不闪烁或移动。
     """
     try:
-        pythoncom.CoInitialize()
-        app = win32com.client.GetActiveObject("Word.Application")
+        app = _active_word()
+        if app is None:
+            return None
         sel_range = app.Selection.Range
         if sel_range is None or sel_range.Start == sel_range.End:
             return None
@@ -279,98 +294,26 @@ def _extract_from_word_com() -> Optional[Tuple[str, str]]:
         return None
 
 
-def _get_clipboard_text() -> str:
-    try:
-        win32clipboard.OpenClipboard()
-        try:
-            if win32clipboard.IsClipboardFormatAvailable(win32clipboard.CF_UNICODETEXT):
-                return win32clipboard.GetClipboardData(win32clipboard.CF_UNICODETEXT) or ""
-        finally:
-            win32clipboard.CloseClipboard()
-    except Exception:
-        pass
-    return ""
-
-
-def _set_clipboard_text(text: str) -> None:
-    try:
-        win32clipboard.OpenClipboard()
-        try:
-            win32clipboard.EmptyClipboard()
-            win32clipboard.SetClipboardData(win32clipboard.CF_UNICODETEXT, text)
-        finally:
-            win32clipboard.CloseClipboard()
-    except Exception:
-        pass
-
-
-def _extract_from_clipboard() -> Optional[Tuple[str, str]]:
-    """
-    全局模式回退通道：备份原剪贴板 -> 发送 Ctrl+C -> 读取选中词 -> 还原原剪贴板。
-    仅在用户点击 'T' 字图标时触发，平时绝不干扰剪贴板。
-    """
-    old_clip = _get_clipboard_text()
-    sentinel = f"__WTRANSLATOR_EMPTY_{time.time()}__"
-    _set_clipboard_text(sentinel)
-
-    # 确保所有修饰键处于释放状态并模拟 Ctrl+C
-    VK_CONTROL = 0x11
-    VK_C = 0x43
-    KEYEVENTF_KEYUP = 0x0002
-    user32 = ctypes.windll.user32
-
-    user32.keybd_event(VK_CONTROL, 0, 0, 0)
-    user32.keybd_event(VK_C, 0, 0, 0)
-    time.sleep(0.02)
-    user32.keybd_event(VK_C, 0, KEYEVENTF_KEYUP, 0)
-    user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
-
-    # 最多 18 × 10ms 短步进轮询：一旦剪贴板出现新内容立即读取并还原，
-    # 把全局划词的固定等待从约 200ms 压到通常 20–60ms。
-    copied = sentinel
-    for _ in range(18):
-        time.sleep(0.01)
-        copied = _get_clipboard_text()
-        if copied != sentinel:
-            break
-
-    # 恢复原剪贴板
-    _set_clipboard_text(old_clip)
-
-    if copied == sentinel or not copied.strip():
-        return None
-
-    cleaned = clean_text(copied)
-    return (cleaned, "") if cleaned else None
-
-
 def capture_selection(
     sentence_word_limit: int = 50,
     global_mode: bool = False,
     for_correction: bool = False,
 ) -> Optional[SelectionContext]:
-    """
-    统一取词与隐形搜句入口：
-    1. 若当前活动窗口是 Word，通过 Word COM 隐形获取选中词与整句；
-    2. 若开启全局模式且当前活动窗口不是 Word，使用剪贴板安全取词；
-    3. 检查所在句子是否超出词数上限（sentence_word_limit）。
-       在纠错模式 (for_correction=True) 下始终保留识别到的所在句子。
-    """
-    extracted = None
-    source_app = "word"
+    """Word COM 入口。非 Word 选区交由独立的 UIA 工作线程读取，绝不隐式复制。"""
+    if not is_word_foreground():
+        return None
+    extracted = _extract_from_word_com()
+    if not extracted:
+        return None
+    return make_context(extracted, "word", sentence_word_limit, for_correction)
 
-    if is_word_foreground():
-        extracted = _extract_from_word_com()
-        source_app = "word"
 
-    if extracted is None:
-        if not global_mode:
-            return None
-        extracted = _extract_from_clipboard()
-        source_app = "global_clipboard"
-        if extracted is None:
-            return None
-
+def make_context(
+    extracted: Tuple[str, str],
+    source_app: str,
+    sentence_word_limit: int = 50,
+    for_correction: bool = False,
+) -> SelectionContext:
     selected_text, full_sentence = extracted
     sel_type, word_cnt = classify_selection(selected_text)
 

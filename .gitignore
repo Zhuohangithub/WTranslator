@@ -1,7 +1,11 @@
 # 忽略本地配置文件（防止泄漏 API Key）与本地生词数据库
 config.json
 wtranslator.db
+wtranslator-backup-*.db
 *.db-journal
+*.db-shm
+*.db-wal
+config.json.tmp
 
 # Python 缓存与打包产物
 __pycache__/

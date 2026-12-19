@@ -19,11 +19,20 @@ def _enable_hot_reload_from_app_dir() -> None:
         "ui_theme",
         "async_tasks",
         "config",
+        "study_schema",
         "storage",
         "extractor",
+        "windows_selection",
         "llm_service",
+        "learning",
         "updater",
         "ui_floating",
+        "ui_learning",
+        "papers",
+        "training",
+        "training_store",
+        "ui_training_dialogs",
+        "ui_training",
         "ui_review",
     )
     for mod_name in hot_modules:
@@ -47,6 +56,7 @@ from PySide6.QtGui import QAction, QColor, QCursor, QFont, QIcon, QPainter, QPai
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from config import (
+    MigrationBlocked,
     create_desktop_shortcut,
     load_config,
     save_config,
@@ -104,7 +114,10 @@ class WTranslatorApp:
         )
 
         # 当悬浮窗收录新词或增量更新句子时，实时刷新复习面板
-        self.coordinator.popup.vocab_updated.connect(self.review_window.reload_cards)
+        self.coordinator.popup.vocab_updated.connect(self.review_window.vocab_updated)
+        self.coordinator.task_runner.superseded.connect(self._refresh_stored)
+        self.review_window.before_switch = self._before_switch
+        self.review_window.library.step()
         # 未配置 API Key 时，气泡窗可原地唤起设置并聚焦 API Key。
         self.coordinator.popup.open_settings_requested.connect(
             lambda: self.open_settings_dialog(focus_api_key=True)
@@ -114,16 +127,34 @@ class WTranslatorApp:
             self._on_config_changed
         )
         self._setup_tray()
+        self.coordinator.notice.connect(self._notify_selection)
+
+    def _refresh_stored(self, result):
+        if result.stored:
+            self.review_window.vocab_updated()
+
+    def _before_switch(self):
+        if self.coordinator.task_runner.is_busy():
+            raise MigrationBlocked("划词查询仍在进行，请等待本次查询完成再切换词库。")
+
+    def _notify_selection(self, message):
+        self.review_window.selection_notice(message)
+        self.tray.showMessage("WTranslator · 取词", message,
+                              QSystemTrayIcon.MessageIcon.Warning, 6000)
 
     def _setup_tray(self) -> None:
         self.tray = QSystemTrayIcon(self.icon, self.app)
-        self.tray.setToolTip("WTranslator - Word 划词翻译与英语复习助手")
+        self.tray.setToolTip("WTranslator · 划词、复习与学术写作")
 
-        menu = QMenu()
-        open_act = QAction("打开英语复习卡片库", menu)
+        self._tray_menu = menu = QMenu()
+        open_act = QAction("打开词句复习库", menu)
         # triggered(bool) 会携带 checked 参数，这里显式丢弃，避免被当成 refresh。
         open_act.triggered.connect(lambda: self.show_review_window())
         menu.addAction(open_act)
+        training = QAction("打开学术写作训练", menu)
+        training.triggered.connect(lambda: self.show_review_window(training=True))
+        menu.addAction(training)
+        menu.addSeparator()
 
         self.global_act = QAction("开启全局划词模式", menu)
         self.global_act.setCheckable(True)
@@ -165,7 +196,10 @@ class WTranslatorApp:
 
     def fast_quit(self) -> None:
         """零延迟快速退出（立即停止轮询、异步任务与持久连接，规避 COM 析构阻塞）。"""
+        if not self.review_window._release_training():
+            return
         try:
+            self.review_window.library.reset()
             self.coordinator.shutdown()
         except Exception:
             pass
@@ -184,7 +218,7 @@ class WTranslatorApp:
         os._exit(0)
 
     def _toggle_global_mode(self, checked: bool) -> None:
-        cfg = load_config()
+        cfg = load_config().copy()
         cfg["global_mode"] = checked
         save_config(cfg)
 
@@ -193,12 +227,16 @@ class WTranslatorApp:
             QSystemTrayIcon.ActivationReason.Trigger,
             QSystemTrayIcon.ActivationReason.DoubleClick,
         ):
-            self.show_review_window()
+            self.show_review_window(training=self.review_window.training_nav.isChecked())
 
-    def show_review_window(self, refresh: bool = True) -> None:
+    def show_review_window(self, refresh: bool = True, *, training=False) -> None:
         # 首轮加载已在 ReviewMainWindow.__init__ 完成，run() 首次显示不再重复查库。
-        if refresh:
-            self.review_window.reload_cards()
+        if refresh and not training and self.review_window.isVisible():
+            self.review_window.reload_cards(keep_position=True)
+        if training:
+            self.review_window.show_training()
+        else:
+            self.review_window.show_review()
         self.review_window.showNormal()
         self.review_window.raise_()
         self.review_window.activateWindow()
@@ -215,6 +253,65 @@ class WTranslatorApp:
         return self.app.exec()
 
 
+def verify_bundle() -> int:
+    """打包冒烟检查。避免读取用户数据或注册快捷键。"""
+    import tempfile
+    import threading
+    import config
+    import comtypes  # noqa: F401 让 COM 的首次初始化发生在主线程
+    import pythoncom
+    from PySide6.QtGui import QImage
+    from papers import encode_image, decode_image
+    from ui_review import SettingsDialog
+    from training_store import TrainingStore
+    from windows_selection import AutomationReader
+
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    config.windows_com_client()
+    app = QApplication([])
+    app.setStyleSheet(build_main_stylesheet())
+    result = []
+
+    def probe():
+        pythoncom.CoInitializeEx(pythoncom.COINIT_MULTITHREADED)
+        try:
+            reader = AutomationReader()
+            result.append(reader.client.TransactionTimeout > 0)
+            del reader
+        finally:
+            pythoncom.CoUninitialize()
+
+    thread = threading.Thread(target=probe)
+    thread.start()
+    with tempfile.TemporaryDirectory() as tmp:
+        config._CONFIG_CACHE = dict(config.DEFAULT_CONFIG, data_dir=tmp)
+        store = VocabStorage(Path(tmp) / "check.db")
+        store.save_new_vocab("example", "word", "", [{"pos": "n.", "meaning": "例子"}])
+        coordinator = SelectionCoordinator(store)
+        coordinator._poll_timer.stop()
+        win = ReviewMainWindow(store)
+        win.show()
+        app.processEvents()
+        settings = SettingsDialog(win)
+        ready = (win.stats_lbl.text().startswith("共 1 词")
+                 and settings.hotkey_edit.keySequence().toString() == "Ctrl+Alt+T")
+        settings.close()
+        win.show_training()
+        app.processEvents()
+        ready = ready and win._training is not None and not TrainingStore(store).history()
+        win.close()
+        coordinator.shutdown()
+        store.close()
+    img = QImage(80, 80, QImage.Format.Format_RGB32)
+    img.fill(Qt.GlobalColor.white)
+    valid = all(decode_image(encode_image(img, fmt, 80)).size() == img.size()
+                for fmt in ("WEBP", "JPEG", "PNG"))
+    thread.join(12)
+    return 0 if ready and valid and result == [True] else 1
+
+
 if __name__ == "__main__":
+    if "--verify-bundle" in sys.argv:
+        sys.exit(verify_bundle())
     instance = WTranslatorApp()
     sys.exit(instance.run())

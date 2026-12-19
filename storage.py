@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from config import APP_DIR, get_db_path
+from study_schema import STUDY_SCHEMA
 
 DB_PATH = APP_DIR / "wtranslator.db"
 OVERDUE_DAYS = 7.0  # 超过 7 天（一周）未复习标红
@@ -66,6 +67,7 @@ class _ConnectionContext:
                 self._conn.rollback()
             except sqlite3.Error:
                 pass
+            raise
         return False
 
 
@@ -172,8 +174,24 @@ class VocabStorage:
 
                 CREATE INDEX IF NOT EXISTS idx_sentences_vocab_id ON sentences(vocab_id);
                 CREATE INDEX IF NOT EXISTS idx_vocab_state_id ON vocab(card_state, id DESC);
-                """
+                """ + STUDY_SCHEMA
             )
+
+    @staticmethod
+    def _queue_analysis(conn, vocab_id, sentence):
+        sid = 0
+        if sentence:
+            row = conn.execute(
+                "SELECT id FROM sentences WHERE vocab_id=? AND sentence=?",
+                (vocab_id, sentence),
+            ).fetchone()
+            if not row:
+                return
+            sid = row[0]
+        elif conn.execute("SELECT 1 FROM analysis_jobs WHERE vocab_id=?", (vocab_id,)).fetchone():
+            return
+        conn.execute("INSERT OR IGNORE INTO analysis_jobs(vocab_id, sentence_id) VALUES (?, ?)",
+                     (vocab_id, sid))
 
     # ------------------------------------------------------------------
     # 查询与写入
@@ -200,14 +218,19 @@ class VocabStorage:
         sentence: str = "",
         sentence_translation: str = "",
         usage_note: str = "",
+        *, auto_analyze: bool = False,
     ) -> Dict[str, Any]:
         """首次保存新单词或新短语，及可选的首条上下文句子。"""
         key = normalize_term(term)
         display_term = re.sub(r"\s+", " ", term.strip()).strip(".,;:!?\"'()[]{}“”‘’")
         ts = now_iso()
         meanings_str = json.dumps(meanings, ensure_ascii=False)
+        sentence = re.sub(r"\s+", " ", sentence.strip())
 
         with self._connect() as conn:
+            # 并发查同一个词时，将查重和写入放在同一写事务里。
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
                 "SELECT id FROM vocab WHERE term_key = ?", (key,)
             ).fetchone()
@@ -217,6 +240,7 @@ class VocabStorage:
                     sentence=sentence,
                     sentence_translation=sentence_translation,
                     usage_note=usage_note,
+                    auto_analyze=auto_analyze,
                 )
 
             cur = conn.execute(
@@ -245,6 +269,8 @@ class VocabStorage:
                         ts,
                     ),
                 )
+            if auto_analyze:
+                self._queue_analysis(conn, vocab_id, sentence)
             conn.commit()
             row = conn.execute(
                 "SELECT * FROM vocab WHERE id = ?", (vocab_id,)
@@ -257,6 +283,7 @@ class VocabStorage:
         sentence: str = "",
         sentence_translation: str = "",
         usage_note: str = "",
+        *, auto_analyze: bool = False,
     ) -> Dict[str, Any]:
         """
         重复划词增量更新：
@@ -266,6 +293,8 @@ class VocabStorage:
         key = normalize_term(term)
         ts = now_iso()
         with self._connect() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT * FROM vocab WHERE term_key = ?", (key,)
             ).fetchone()
@@ -318,6 +347,8 @@ class VocabStorage:
                         (sentence_translation.strip(), usage_note.strip(), dup["id"]),
                     )
 
+            if auto_analyze:
+                self._queue_analysis(conn, vocab_id, re.sub(r"\s+", " ", sentence.strip()))
             conn.commit()
             updated = conn.execute(
                 "SELECT * FROM vocab WHERE id = ?", (vocab_id,)
@@ -326,7 +357,7 @@ class VocabStorage:
             res["just_resurrected"] = was_deleted
             return res
 
-    def mark_reviewed(self, vocab_id: int) -> Optional[Dict[str, Any]]:
+    def mark_reviewed(self, vocab_id: int, *, include_sentences=True) -> Optional[Dict[str, Any]]:
         """
         点击卡片完成一次复习：
         - 复习次数 +1
@@ -363,7 +394,7 @@ class VocabStorage:
             updated = conn.execute(
                 "SELECT * FROM vocab WHERE id = ?", (vocab_id,)
             ).fetchone()
-            return self._enrich_row(conn, dict(updated))
+            return self._enrich_row(conn, dict(updated), None if include_sentences else [])
 
     def soft_delete_card(self, vocab_id: int) -> None:
         """软删除卡片（仅从复习面板隐藏，保留词条和例句，下次划到触发黄框“又回来啦”）。"""
@@ -372,6 +403,39 @@ class VocabStorage:
                 "UPDATE vocab SET card_state = 'deleted' WHERE id = ?", (vocab_id,)
             )
             conn.commit()
+
+    def list_summaries(self, vocab_id=None):
+        """只取列表必要字段，不预载例句、关联词或大图。"""
+        sql = """
+            SELECT v.*, (SELECT count(*) FROM sentences s WHERE s.vocab_id=v.id) AS sentence_count,
+              (SELECT group_concat(DISTINCT t.domain || char(31) || t.purpose)
+                 FROM usage_tags t WHERE t.vocab_id=v.id AND (t.domain!='' OR t.purpose!='')) AS scenes
+            FROM vocab v WHERE v.card_state!='deleted'
+        """
+        args = ()
+        if vocab_id is not None:
+            sql += " AND v.id=?"
+            args = (vocab_id,)
+        now = datetime.now(timezone.utc)
+        with self._connect() as conn:
+            cards = []
+            for row in conn.execute(sql, args):
+                card = self._enrich_row(None, dict(row), sentences=[], now_dt=now)
+                card.pop("sentences")
+                card["scenes"] = [tuple(item.split("\x1f")) for item in
+                                  (card["scenes"] or "").split(",") if item]
+                cards.append(card)
+        cards.sort(key=lambda card: ({"red": 0, "yellow": 1, "blue": 2}[card["box_color"]], -card["id"]))
+        return cards
+
+    def examples(self, vocab_id):
+        with self._connect() as conn:
+            return [dict(r) for r in conn.execute("""
+                SELECT s.*, t.domain, t.purpose, t.locked, t.origin
+                FROM sentences s LEFT JOIN usage_tags t
+                  ON s.vocab_id=t.vocab_id AND s.id=t.sentence_id
+                WHERE s.vocab_id=? ORDER BY s.id DESC
+            """, (vocab_id,))]
 
     def list_active_cards(self) -> List[Dict[str, Any]]:
         """批量获取所有未删除卡片及其例句（固定 2 条 SQL，无 N+1 查询）。"""

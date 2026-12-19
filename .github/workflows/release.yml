@@ -24,24 +24,26 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install PySide6 pywin32 httpx pyinstaller
+          python -m pip install -r requirements.txt pyinstaller
 
-      - name: Build Fast Directory Package with PyInstaller
+      - name: Run isolated desktop tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m pytest -q -p no:cacheprovider
+
+      - name: Build and verify Windows package
+        run: python build_release.py
+
+      - name: Verify release tag and calculate SHA-256
+        if: startsWith(github.ref, 'refs/tags/v')
+        id: package
+        shell: pwsh
         run: |
-          python -c "import config; config.ensure_app_ico()"
-          pyinstaller --noconfirm --onedir --windowed `
-            --name "WTranslator" `
-            --icon "app.ico" `
-            --add-data "version.json;." `
-            --add-data "app.ico;." `
-            --hidden-import "win32com.client" `
-            --hidden-import "pythoncom" `
-            --hidden-import "win32clipboard" `
-            main.py
-          Copy-Item "version.json" "dist/WTranslator/version.json" -Force
-          Copy-Item "app.ico" "dist/WTranslator/app.ico" -Force
-          Copy-Item "install.bat" "dist/WTranslator/install.bat" -Force
-          Compress-Archive -Path "dist/WTranslator/*" -DestinationPath "dist/WTranslator-Windows-Setup.zip" -Force
+          $manifest = Get-Content -LiteralPath version.json -Raw -Encoding utf8 | ConvertFrom-Json
+          if ("v$($manifest.version)" -ne $env:GITHUB_REF_NAME) { throw "Tag and manifest differ" }
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath dist/WTranslator-Windows-Setup.zip).Hash.ToLowerInvariant()
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
+          "changelog=$($manifest.changelog)" >> $env:GITHUB_OUTPUT
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
@@ -54,4 +56,22 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/WTranslator-Windows-Setup.zip
-          generate_release_notes: true
+          fail_on_unmatched_files: true
+          name: WTranslator ${{ github.ref_name }}
+          body: |
+            ## Windows 完整安装包
+
+            [下载 WTranslator-Windows-Setup.zip](${{ github.server_url }}/${{ github.repository }}/releases/download/${{ github.ref_name }}/WTranslator-Windows-Setup.zip)
+
+            ${{ steps.package.outputs.changelog }}
+
+            ### 安装与升级
+
+            1. 如果正在使用旧版，请先从托盘退出，备份原数据目录和程序目录中的 `config.json`。
+            2. 将整个 ZIP 解压到新的可写目录，保留 `_internal`。请勿覆盖已有在线更新脚本的旧目录。
+            3. 如需沿用设置，在首次启动前将原 `config.json` 复制到新程序旁。运行 `WTranslator.exe`，或运行 `install.bat` 创建桌面快捷方式。
+            4. 原词库如位于旧程序目录，在「设置」中将数据目录指向原词库所在文件夹。
+
+            「在线更新」同步程序脚本和版本清单。从 v1.1.0 升级后仍需安装一次完整包以补齐全局取词及写作训练组件。
+
+            SHA-256 `${{ steps.package.outputs.sha256 }}`

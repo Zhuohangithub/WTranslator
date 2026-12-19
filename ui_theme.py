@@ -98,6 +98,7 @@ _UPDATE_ACCESS_ERROR = "GitHub 更新源拒绝访问，请检查仓库是否公�
 _MODEL_HTTP_ERRORS = {
     400: "模型服务拒绝了请求参数，请检查模型名称与接口地址是否匹配。",
     401: _MODEL_ACCESS_ERROR,
+    402: "模型服务提示余额或可用额度不足，请检查账户后重试。",
     403: _MODEL_ACCESS_ERROR,
     404: "找不到模型接口，请检查 Base URL 是否填写了服务商要求的接口路径。",
     429: "模型请求过于频繁或账户额度不足，请稍后重试或检查账户额度。",
@@ -219,6 +220,73 @@ def build_main_stylesheet() -> str:
         border: 1px solid #D9C2C0;
         border-radius: 7px;
         padding: 9px 11px;
+    }}
+
+    QPushButton#PageTab {{
+        background-color: transparent;
+        color: {p['fg_muted']};
+        border: none;
+        border-radius: 0;
+        border-bottom: 3px solid transparent;
+        font-size: 17px;
+        font-weight: 600;
+        padding: 6px 10px 9px;
+    }}
+    QPushButton#PageTab:hover {{ color: {p['primary']}; }}
+    QPushButton#PageTab:checked {{
+        color: {p['fg']};
+        border-bottom-color: {p['primary']};
+    }}
+    QPlainTextEdit, QTextBrowser, QListWidget, QTableWidget, QKeySequenceEdit {{
+        background: {p['surface']};
+        color: {p['fg']};
+        border: 1px solid {p['border_strong']};
+        border-radius: 7px;
+        padding: 6px;
+        selection-background-color: {p['accent_soft']};
+        selection-color: {p['fg']};
+    }}
+    QPlainTextEdit:focus, QKeySequenceEdit:focus {{ border-color: {p['focus']}; }}
+    QHeaderView::section {{
+        background: {p['accent_soft']};
+        color: {p['fg_soft']};
+        border: none;
+        padding: 6px 8px;
+        font-weight: 600;
+    }}
+    QTableWidget::item {{
+        border: none;
+        border-bottom: 1px solid {p['border']};
+        padding: 4px;
+    }}
+    QTableWidget::item:selected {{
+        background: {p['accent_soft']};
+        color: {p['fg']};
+    }}
+    QSplitter::handle {{ background-color: transparent; }}
+    QSplitter::handle:hover {{ background-color: {p['border_strong']}; }}
+    QFrame#WritingPrompt {{
+        background-color: {p['surface']};
+        border: 1px solid {p['border']};
+        border-radius: 8px;
+    }}
+    QLabel#BodyText {{ font-size: 15px; color: {p['fg']}; }}
+    QLabel#CaptionText {{ font-size: 13px; color: {p['fg_soft']}; }}
+    QPlainTextEdit#WritingEditor {{
+        padding: 14px;
+        font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif;
+        font-size: 17px;
+        border-color: {p['border']};
+    }}
+    QPlainTextEdit#WritingEditor:focus {{ border-color: {p['focus']}; }}
+    QTextBrowser#TrainingFeedback {{ padding: 12px; font-size: 14px; }}
+    QTabWidget::pane {{ border: none; }}
+    QTabBar::tab {{
+        background: transparent; color: {p['fg_muted']}; padding: 8px 16px;
+        border-bottom: 2px solid transparent;
+    }}
+    QTabBar::tab:selected {{
+        color: {p['primary']}; border-bottom: 2px solid {p['primary']}; font-weight: 600;
     }}
 
     /* ---- 按钮等级：primary / default / ghost / danger ---- */
@@ -344,10 +412,6 @@ def build_main_stylesheet() -> str:
     QLineEdit[mono="true"] {{
         font-family: {f['mono']};
         font-size: 12px;
-    }}
-    QComboBox::drop-down {{
-        border: none;
-        width: 20px;
     }}
     QComboBox QAbstractItemView {{
         background-color: {p['surface']};
